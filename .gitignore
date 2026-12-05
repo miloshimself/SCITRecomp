@@ -1,0 +1,22 @@
+# Build outputs and lifted game code (derived from user's own game binaries)
+build/
+generated/
+
+# Original game assets (bring-your-own-copy — never commit!)
+Santa Claus in Trouble/
+*.exe
+*.dll
+*.pak
+*.bin
+
+# Compiled artifacts & Metal shader caches
+*.o
+*.metallib
+*.metallib.tmp
+
+# macOS / editor clutter
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

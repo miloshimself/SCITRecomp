@@ -71,7 +71,9 @@ make app-standalone    # Self-contained .app with game data bundled inside Conte
 
 ---
 
-## Caches & Save Data
+## Caches, Logs & Save Data
 
+- **Save Data & Settings**: `~/Library/Application Support/SantaClausInTrouble/` (`savegame*.bin`, `useroptions.bin`) — stored outside the `.app` so saves survive rebuilds and signed bundles stay read-only.
+- **Runtime Log**: `~/Library/Application Support/SantaClausInTrouble/log.txt` (overwritten fresh on each launch).
+- **Custom Player Name** *(optional)*: Defaults to your macOS account name; to override it, create `~/Library/Application Support/SantaClausInTrouble/player_name.txt` with your desired name (or set `SCIT_PLAYER_NAME`).
 - **Metal PSO Cache**: `~/Library/Caches/SantaClausInTroubleRecomp/pso_cache.metallib` (automatically saved and reused across runs to eliminate shader/PSO compilation stutters).
-- **Logs & Save Data**: Runtime logs (`log.txt`) are written to `~/Library/Application Support/SantaClausInTrouble/` so signed `.app` bundles stay read-only and original game `.pak` archives are never modified.

@@ -236,6 +236,32 @@ struct D3D9Device {
     // Dynamic buffers bound in the current command buffer (reset on Present)
     std::vector<D3D9Buffer*> frame_bound_bufs;
 
+    // Triple-buffered transient ring buffer for Draw*PrimitiveUP (zero per-draw MTLBuffer allocs)
+    static constexpr uint32_t kRingSize = 8u << 20; // 8 MB per frame-in-flight
+    id<MTLBuffer> ring_buf[3] = { nil, nil, nil };
+    uint32_t ring_idx = 0;
+    uint32_t ring_off = 0;
+
+    // Per-encoder Metal state tracking (reset on every new MTLRenderCommandEncoder)
+    id<MTLRenderPipelineState> enc_pso = nil;
+    id<MTLDepthStencilState>   enc_dss = nil;
+    uint32_t enc_cull = 0xFFFFFFFFu;
+    bool enc_vp_valid = false;
+    MTLViewport enc_vp = {};
+    bool enc_sc_valid = false;
+    MTLScissorRect enc_sc = {};
+    id<MTLTexture>      enc_tex[16] = {};
+    id<MTLSamplerState> enc_samp[16] = {};
+    id<MTLBuffer>       enc_vb[8] = {};
+    uint32_t            enc_vb_off[8] = {};
+    bool enc_vs_f_dirty = true;
+    bool enc_vs_i_dirty = true;
+    bool enc_vs_b_dirty = true;
+    bool enc_ps_f_dirty = true;
+    bool enc_ps_i_dirty = true;
+    bool enc_ps_b_dirty = true;
+    bool enc_alpha_dirty = true;
+
     uint64_t frame_count = 0;
     uint64_t draw_count = 0;
     uint64_t api_draw_calls = 0;
@@ -276,18 +302,35 @@ static void d3d9_init_binary_archive(D3D9Device* dev) {
     }
 }
 
-void d3d9_flush_shader_cache() {
+static void d3d9_flush_shader_cache_impl(bool async) {
     D3D9Device* dev = g_active_d3d9_dev;
     if (!dev || !dev->bin_archive || !dev->bin_archive_dirty || dev->bin_archive_path.empty()) return;
     dev->bin_archive_dirty = false;
-    std::string tmp_path = dev->bin_archive_path + ".tmp";
-    NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
-    NSError* err = nil;
-    if ([dev->bin_archive serializeToURL:tmp_url error:&err]) {
-        std::rename(tmp_path.c_str(), dev->bin_archive_path.c_str());
-        std::printf("[d3d9_metal] Saved Metal binary PSO cache (%u hits, %u newly cached)\n",
-                    dev->bin_archive_hits, dev->bin_archive_misses);
+    id<MTLBinaryArchive> archive = dev->bin_archive;
+    std::string dst_path = dev->bin_archive_path;
+    uint32_t hits = dev->bin_archive_hits;
+    uint32_t misses = dev->bin_archive_misses;
+    auto do_save = [archive, dst_path, hits, misses]() {
+        @autoreleasepool {
+            std::string tmp_path = dst_path + ".tmp";
+            NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+            NSError* err = nil;
+            if ([archive serializeToURL:tmp_url error:&err]) {
+                std::rename(tmp_path.c_str(), dst_path.c_str());
+                std::printf("[d3d9_metal] Saved Metal binary PSO cache (%u hits, %u newly cached)\n",
+                            hits, misses);
+            }
+        }
+    };
+    if (async) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ do_save(); });
+    } else {
+        do_save();
     }
+}
+
+void d3d9_flush_shader_cache() {
+    d3d9_flush_shader_cache_impl(false);
 }
 
 static uint32_t g_vt_d3d9 = 0;
@@ -319,10 +362,44 @@ static void dev_end_encoder(D3D9Device* dev) {
     dev->encoder_dirty = true;
 }
 
+static void dev_reset_encoder_cache(D3D9Device* dev) {
+    dev->enc_pso = nil;
+    dev->enc_dss = nil;
+    dev->enc_cull = 0xFFFFFFFFu;
+    dev->enc_vp_valid = false;
+    dev->enc_sc_valid = false;
+    for (int i = 0; i < 16; i++) { dev->enc_tex[i] = nil; dev->enc_samp[i] = nil; }
+    for (int i = 0; i < 8; i++)  { dev->enc_vb[i] = nil;  dev->enc_vb_off[i] = 0xFFFFFFFFu; }
+    dev->enc_vs_f_dirty = true;
+    dev->enc_vs_i_dirty = true;
+    dev->enc_vs_b_dirty = true;
+    dev->enc_ps_f_dirty = true;
+    dev->enc_ps_i_dirty = true;
+    dev->enc_ps_b_dirty = true;
+    dev->enc_alpha_dirty = true;
+}
+
+static id<MTLBuffer> dev_ring_alloc(D3D9Device* dev, const void* src, size_t bytes, uint32_t& out_offset) {
+    uint32_t aligned = (uint32_t)((bytes + 15u) & ~15u);
+    id<MTLBuffer> rb = dev->ring_buf[dev->ring_idx];
+    if (rb && aligned <= D3D9Device::kRingSize && (dev->ring_off + aligned) <= D3D9Device::kRingSize) {
+        out_offset = dev->ring_off;
+        std::memcpy((uint8_t*)[rb contents] + out_offset, src, bytes);
+        dev->ring_off += aligned;
+        return rb;
+    }
+    out_offset = 0;
+    return [dev->mtl_dev newBufferWithBytes:src length:std::max<size_t>(16u, bytes) options:MTLResourceStorageModeShared];
+}
+
 static void dev_ensure_cmd_buf(D3D9Device* dev) {
     if (!dev->cmd_buf) {
         dev->cmd_buf = [dev->mtl_queue commandBuffer];
     }
+}
+
+static void dev_ensure_drawable(D3D9Device* dev) {
+    dev_ensure_cmd_buf(dev);
     if (!dev->drawable && dev->metal_layer) {
         CGSize want = CGSizeMake(dev->bb_width, dev->bb_height);
         if (dev->metal_layer.drawableSize.width != want.width || dev->metal_layer.drawableSize.height != want.height) {
@@ -335,7 +412,7 @@ static void dev_ensure_cmd_buf(D3D9Device* dev) {
 static id<MTLTexture> surface_get_mtl_tex(D3D9Device* dev, D3D9Surface* s) {
     if (!s) return nil;
     if (s->is_backbuffer) {
-        dev_ensure_cmd_buf(dev);
+        dev_ensure_drawable(dev);
         return dev->drawable ? dev->drawable.texture : nil;
     }
     if (s->parent_tex) return s->parent_tex->mtl_tex;
@@ -384,6 +461,11 @@ static void dev_ensure_encoder(D3D9Device* dev) {
     dev->pending_clear_stencil = false;
     dev->encoder = [dev->cmd_buf renderCommandEncoderWithDescriptor:rpd];
     dev->encoder_dirty = false;
+    dev_reset_encoder_cache(dev);
+    if (dev->encoder) {
+        [dev->encoder setFrontFacingWinding:MTLWindingClockwise];
+        if (dev->dummy_zero_vb) [dev->encoder setVertexBuffer:dev->dummy_zero_vb offset:0 atIndex:16];
+    }
 }
 
 // --- Shared Texture & Surface Creation / Upload ---
@@ -891,61 +973,114 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
 
     id<MTLRenderPipelineState> pso = get_or_build_pso(dev, override_stride);
     if (!pso) return false;
-    [dev->encoder setRenderPipelineState:pso];
-    if (dev->ds) [dev->encoder setDepthStencilState:get_or_build_dss(dev)];
-    if (dev->dummy_zero_vb) [dev->encoder setVertexBuffer:dev->dummy_zero_vb offset:0 atIndex:16];
+    if (pso != dev->enc_pso) {
+        [dev->encoder setRenderPipelineState:pso];
+        dev->enc_pso = pso;
+    }
+    if (dev->ds) {
+        id<MTLDepthStencilState> dss = get_or_build_dss(dev);
+        if (dss != dev->enc_dss) {
+            [dev->encoder setDepthStencilState:dss];
+            dev->enc_dss = dss;
+        }
+    }
 
     MTLViewport vp = { dev->vp_x, dev->vp_y, std::max(1.0f, dev->vp_w), std::max(1.0f, dev->vp_h), dev->vp_minz, dev->vp_maxz };
-    [dev->encoder setViewport:vp];
+    if (!dev->enc_vp_valid ||
+        vp.originX != dev->enc_vp.originX || vp.originY != dev->enc_vp.originY ||
+        vp.width   != dev->enc_vp.width   || vp.height  != dev->enc_vp.height  ||
+        vp.znear   != dev->enc_vp.znear   || vp.zfar    != dev->enc_vp.zfar) {
+        [dev->encoder setViewport:vp];
+        dev->enc_vp = vp;
+        dev->enc_vp_valid = true;
+    }
 
     id<MTLTexture> rt0 = surface_get_mtl_tex(dev, dev->rt[0]);
     NSUInteger rw = rt0 ? rt0.width : dev->bb_width;
     NSUInteger rh = rt0 ? rt0.height : dev->bb_height;
+    MTLScissorRect sr = { 0, 0, rw, rh };
+    bool have_sr = (rw > 0 && rh > 0);
     if (dev->render_states[174]) { // D3DRS_SCISSORTESTENABLE
         NSUInteger x0 = (NSUInteger)std::clamp<int32_t>(dev->sc_l, 0, (int32_t)rw);
         NSUInteger y0 = (NSUInteger)std::clamp<int32_t>(dev->sc_t, 0, (int32_t)rh);
         NSUInteger x1 = (NSUInteger)std::clamp<int32_t>(dev->sc_r, (int32_t)x0, (int32_t)rw);
         NSUInteger y1 = (NSUInteger)std::clamp<int32_t>(dev->sc_b, (int32_t)y0, (int32_t)rh);
         if (x1 > x0 && y1 > y0) {
-            MTLScissorRect sr = { x0, y0, x1 - x0, y1 - y0 };
-            [dev->encoder setScissorRect:sr];
+            sr = { x0, y0, x1 - x0, y1 - y0 };
+            have_sr = true;
+        } else {
+            have_sr = false;
         }
-    } else if (rw > 0 && rh > 0) {
-        MTLScissorRect sr = { 0, 0, rw, rh };
+    }
+    if (have_sr && (!dev->enc_sc_valid ||
+                    sr.x != dev->enc_sc.x || sr.y != dev->enc_sc.y ||
+                    sr.width != dev->enc_sc.width || sr.height != dev->enc_sc.height)) {
         [dev->encoder setScissorRect:sr];
+        dev->enc_sc = sr;
+        dev->enc_sc_valid = true;
     }
 
     uint32_t cull = dev->render_states[22]; // D3DRS_CULLMODE: 1=NONE, 2=CW, 3=CCW
-    [dev->encoder setCullMode:(cull == 2) ? MTLCullModeFront : (cull == 3) ? MTLCullModeBack : MTLCullModeNone];
-    [dev->encoder setFrontFacingWinding:MTLWindingClockwise];
+    if (cull != dev->enc_cull) {
+        [dev->encoder setCullMode:(cull == 2) ? MTLCullModeFront : (cull == 3) ? MTLCullModeBack : MTLCullModeNone];
+        dev->enc_cull = cull;
+    }
 
     // If using fallback VS, populate c[252] for XYZRHW quads
     if (!dev->cur_vs || dev->cur_vs->is_pixel || !dev->cur_vs->mtl_fn) {
-        dev->vs_const_f[252 * 4 + 0] = 1.0f / std::max(1.0f, dev->vp_w);
-        dev->vs_const_f[252 * 4 + 1] = 1.0f / std::max(1.0f, dev->vp_h);
-        dev->vs_const_f[252 * 4 + 2] = ((dev->cur_fvf & 0x0E) == 0x04) ? 1.0f : 0.0f;
+        float inv_w = 1.0f / std::max(1.0f, dev->vp_w);
+        float inv_h = 1.0f / std::max(1.0f, dev->vp_h);
+        float is_rhw = ((dev->cur_fvf & 0x0E) == 0x04) ? 1.0f : 0.0f;
+        if (dev->vs_const_f[252 * 4 + 0] != inv_w || dev->vs_const_f[252 * 4 + 1] != inv_h || dev->vs_const_f[252 * 4 + 2] != is_rhw) {
+            dev->vs_const_f[252 * 4 + 0] = inv_w;
+            dev->vs_const_f[252 * 4 + 1] = inv_h;
+            dev->vs_const_f[252 * 4 + 2] = is_rhw;
+            dev->enc_vs_f_dirty = true;
+        }
     }
 
-    // Bind shader constant buffers
-    [dev->encoder setVertexBytes:dev->vs_const_f length:sizeof(dev->vs_const_f) atIndex:0];
-    [dev->encoder setVertexBytes:dev->vs_const_i length:sizeof(dev->vs_const_i) atIndex:1];
-    [dev->encoder setVertexBytes:dev->vs_const_b length:sizeof(dev->vs_const_b) atIndex:2];
+    // Bind shader constant buffers only when dirty
+    if (dev->enc_vs_f_dirty) {
+        [dev->encoder setVertexBytes:dev->vs_const_f length:sizeof(dev->vs_const_f) atIndex:0];
+        dev->enc_vs_f_dirty = false;
+    }
+    if (dev->enc_vs_i_dirty) {
+        [dev->encoder setVertexBytes:dev->vs_const_i length:sizeof(dev->vs_const_i) atIndex:1];
+        dev->enc_vs_i_dirty = false;
+    }
+    if (dev->enc_vs_b_dirty) {
+        [dev->encoder setVertexBytes:dev->vs_const_b length:sizeof(dev->vs_const_b) atIndex:2];
+        dev->enc_vs_b_dirty = false;
+    }
 
-    [dev->encoder setFragmentBytes:dev->ps_const_f length:sizeof(dev->ps_const_f) atIndex:0];
-    [dev->encoder setFragmentBytes:dev->ps_const_i length:sizeof(dev->ps_const_i) atIndex:1];
-    [dev->encoder setFragmentBytes:dev->ps_const_b length:sizeof(dev->ps_const_b) atIndex:2];
-    float alpha_test[4] = {
-        dev->render_states[15] ? 1.0f : 0.0f,
-        (float)(dev->render_states[24] & 0xFFu) / 255.0f,
-        (float)(dev->render_states[25] ? dev->render_states[25] : 8u),
-        0.0f
-    };
-    [dev->encoder setFragmentBytes:alpha_test length:sizeof(alpha_test) atIndex:3];
+    if (dev->enc_ps_f_dirty) {
+        [dev->encoder setFragmentBytes:dev->ps_const_f length:sizeof(dev->ps_const_f) atIndex:0];
+        dev->enc_ps_f_dirty = false;
+    }
+    if (dev->enc_ps_i_dirty) {
+        [dev->encoder setFragmentBytes:dev->ps_const_i length:sizeof(dev->ps_const_i) atIndex:1];
+        dev->enc_ps_i_dirty = false;
+    }
+    if (dev->enc_ps_b_dirty) {
+        [dev->encoder setFragmentBytes:dev->ps_const_b length:sizeof(dev->ps_const_b) atIndex:2];
+        dev->enc_ps_b_dirty = false;
+    }
+    if (dev->enc_alpha_dirty) {
+        float alpha_test[4] = {
+            dev->render_states[15] ? 1.0f : 0.0f,
+            (float)(dev->render_states[24] & 0xFFu) / 255.0f,
+            (float)(dev->render_states[25] ? dev->render_states[25] : 8u),
+            0.0f
+        };
+        [dev->encoder setFragmentBytes:alpha_test length:sizeof(alpha_test) atIndex:3];
+        dev->enc_alpha_dirty = false;
+    }
 
-    // Bind fragment textures & samplers
+    // Bind fragment textures & samplers only when changed
     D3D9Shader* ps = (dev->cur_ps && dev->cur_ps->is_pixel && dev->cur_ps->mtl_fn) ? dev->cur_ps : dev->fallback_ps;
-    for (int s = 0; s < 16; s++) {
-        if (!(ps->compiled.sampler_mask & (1u << s))) continue;
+    uint32_t smask = ps->compiled.sampler_mask;
+    for (int s = 0; smask; s++, smask >>= 1) {
+        if (!(smask & 1u)) continue;
         D3D9SamplerKind want = ps->compiled.sampler_kinds[s];
         id<MTLTexture> t = nil;
         if (dev->textures[s] && dev->textures[s]->mtl_tex) {
@@ -956,8 +1091,15 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
             if (ok) t = dev->textures[s]->mtl_tex;
         }
         if (!t) t = (want == SAMP_CUBE) ? dev->dummy_tex_cube : (want == SAMP_VOLUME) ? dev->dummy_tex_3d : dev->dummy_tex_2d;
-        [dev->encoder setFragmentTexture:t atIndex:s];
-        [dev->encoder setFragmentSamplerState:get_or_build_sampler(dev, s) atIndex:s];
+        if (t != dev->enc_tex[s]) {
+            [dev->encoder setFragmentTexture:t atIndex:s];
+            dev->enc_tex[s] = t;
+        }
+        id<MTLSamplerState> samp = get_or_build_sampler(dev, s);
+        if (samp != dev->enc_samp[s]) {
+            [dev->encoder setFragmentSamplerState:samp atIndex:s];
+            dev->enc_samp[s] = samp;
+        }
     }
     return true;
 }
@@ -1394,9 +1536,11 @@ static void dev_Present(CpuCtx* ctx) {
         }
         for (D3D9Buffer* b : dev->frame_bound_bufs) b->bound_in_cmd = false;
         dev->frame_bound_bufs.clear();
+        dev->ring_idx = (dev->ring_idx + 1u) % 3u;
+        dev->ring_off = 0;
         dev->frame_count++;
         if (dev->bin_archive_dirty && (dev->frame_count - dev->bin_archive_last_dirty_frame) >= 90) {
-            d3d9_flush_shader_cache();
+            d3d9_flush_shader_cache_impl(true);
         }
         if (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % 60) == 0) {
             std::printf("[d3d9_metal] Presented frame %llu (api_draws=%llu mtl_draws=%llu shaders=%u/%u tex=%u)\n",
@@ -1595,7 +1739,12 @@ static void dev_GetViewport(CpuCtx* ctx) {
 static void dev_SetRenderState(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t st = stack_arg(ctx, 1), val = stack_arg(ctx, 2);
-    if (st < 256) dev->render_states[st] = val;
+    if (st < 256) {
+        if (dev->render_states[st] != val) {
+            dev->render_states[st] = val;
+            if (st == 15 || st == 24 || st == 25) dev->enc_alpha_dirty = true;
+        }
+    }
     ret_stdcall(ctx, 3, 0);
 }
 static void dev_GetRenderState(CpuCtx* ctx) {
@@ -1649,6 +1798,29 @@ static void dev_ValidateDevice(CpuCtx* ctx) {
 
 static void debug_trace_draw(D3D9Device*, const char*, uint32_t, uint32_t, uint32_t) {}
 
+static inline void dev_bind_vertex_streams(D3D9Device* dev) {
+    for (int s = 0; s < 8; s++) {
+        id<MTLBuffer> want_buf = nil;
+        uint32_t want_off = 0;
+        if (dev->streams[s].vb && dev->streams[s].vb->mtl_buf) {
+            if (!dev->streams[s].vb->bound_in_cmd) {
+                dev->streams[s].vb->bound_in_cmd = true;
+                dev->frame_bound_bufs.push_back(dev->streams[s].vb);
+            }
+            want_buf = dev->streams[s].vb->mtl_buf;
+            want_off = dev->streams[s].offset;
+        } else if (dev->dummy_zero_vb) {
+            want_buf = dev->dummy_zero_vb;
+            want_off = 0;
+        }
+        if (want_buf && (want_buf != dev->enc_vb[s] || want_off != dev->enc_vb_off[s])) {
+            [dev->encoder setVertexBuffer:want_buf offset:want_off atIndex:8 + s];
+            dev->enc_vb[s] = want_buf;
+            dev->enc_vb_off[s] = want_off;
+        }
+    }
+}
+
 // --- Draw Calls ---
 static void dev_DrawPrimitive(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
@@ -1656,24 +1828,12 @@ static void dev_DrawPrimitive(CpuCtx* ctx) {
     if (prim_cnt == 0) { ret_stdcall(ctx, 4, 0); return; }
     dev->api_draw_calls++;
     debug_trace_draw(dev, "DP", pt, prim_cnt, dev->streams[0].stride);
-    @autoreleasepool {
-        if (dev_bind_common_draw_state(dev, 0)) {
-            for (int s = 0; s < 8; s++) {
-                if (dev->streams[s].vb && dev->streams[s].vb->mtl_buf) {
-                    if (!dev->streams[s].vb->bound_in_cmd) {
-                        dev->streams[s].vb->bound_in_cmd = true;
-                        dev->frame_bound_bufs.push_back(dev->streams[s].vb);
-                    }
-                    [dev->encoder setVertexBuffer:dev->streams[s].vb->mtl_buf offset:dev->streams[s].offset atIndex:8 + s];
-                } else if (dev->dummy_zero_vb) {
-                    [dev->encoder setVertexBuffer:dev->dummy_zero_vb offset:0 atIndex:8 + s];
-                }
-            }
-            uint32_t vcnt = 0;
-            MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, vcnt);
-            [dev->encoder drawPrimitives:mpt vertexStart:start_v vertexCount:vcnt];
-            dev->draw_count++;
-        }
+    if (dev_bind_common_draw_state(dev, 0)) {
+        dev_bind_vertex_streams(dev);
+        uint32_t vcnt = 0;
+        MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, vcnt);
+        [dev->encoder drawPrimitives:mpt vertexStart:start_v vertexCount:vcnt];
+        dev->draw_count++;
     }
     ret_stdcall(ctx, 4, 0);
 }
@@ -1687,31 +1847,19 @@ static void dev_DrawIndexedPrimitive(CpuCtx* ctx) {
     if (prim_cnt == 0 || !dev->cur_ib || !dev->cur_ib->mtl_buf) { ret_stdcall(ctx, 7, 0); return; }
     dev->api_draw_calls++;
     debug_trace_draw(dev, "DIP", pt, prim_cnt, dev->streams[0].stride);
-    @autoreleasepool {
-        if (dev_bind_common_draw_state(dev, 0)) {
-            for (int s = 0; s < 8; s++) {
-                if (dev->streams[s].vb && dev->streams[s].vb->mtl_buf) {
-                    if (!dev->streams[s].vb->bound_in_cmd) {
-                        dev->streams[s].vb->bound_in_cmd = true;
-                        dev->frame_bound_bufs.push_back(dev->streams[s].vb);
-                    }
-                    [dev->encoder setVertexBuffer:dev->streams[s].vb->mtl_buf offset:dev->streams[s].offset atIndex:8 + s];
-                } else if (dev->dummy_zero_vb) {
-                    [dev->encoder setVertexBuffer:dev->dummy_zero_vb offset:0 atIndex:8 + s];
-                }
-            }
-            if (!dev->cur_ib->bound_in_cmd) {
-                dev->cur_ib->bound_in_cmd = true;
-                dev->frame_bound_bufs.push_back(dev->cur_ib);
-            }
-            uint32_t icnt = 0;
-            MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, icnt);
-            bool is32 = (dev->cur_ib->format == D3DFMT_INDEX32);
-            MTLIndexType itype = is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
-            uint32_t ioff = start_i * (is32 ? 4u : 2u);
-            [dev->encoder drawIndexedPrimitives:mpt indexCount:icnt indexType:itype indexBuffer:dev->cur_ib->mtl_buf indexBufferOffset:ioff instanceCount:1 baseVertex:base_v baseInstance:0];
-            dev->draw_count++;
+    if (dev_bind_common_draw_state(dev, 0)) {
+        dev_bind_vertex_streams(dev);
+        if (!dev->cur_ib->bound_in_cmd) {
+            dev->cur_ib->bound_in_cmd = true;
+            dev->frame_bound_bufs.push_back(dev->cur_ib);
         }
+        uint32_t icnt = 0;
+        MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, icnt);
+        bool is32 = (dev->cur_ib->format == D3DFMT_INDEX32);
+        MTLIndexType itype = is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+        uint32_t ioff = start_i * (is32 ? 4u : 2u);
+        [dev->encoder drawIndexedPrimitives:mpt indexCount:icnt indexType:itype indexBuffer:dev->cur_ib->mtl_buf indexBufferOffset:ioff instanceCount:1 baseVertex:base_v baseInstance:0];
+        dev->draw_count++;
     }
     ret_stdcall(ctx, 7, 0);
 }
@@ -1723,16 +1871,17 @@ static void dev_DrawPrimitiveUP(CpuCtx* ctx) {
     if (prim_cnt == 0 || !vdata || !stride) { ret_stdcall(ctx, 5, 0); return; }
     dev->api_draw_calls++;
     debug_trace_draw(dev, "DPUP", pt, prim_cnt, stride);
-    @autoreleasepool {
-        uint32_t vcnt = 0;
-        MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, vcnt);
-        if (dev_bind_common_draw_state(dev, stride)) {
-            size_t vbytes = (size_t)vcnt * stride;
-            id<MTLBuffer> vb = [dev->mtl_dev newBufferWithBytes:MEM_PTR(vdata) length:vbytes options:MTLResourceStorageModeShared];
-            [dev->encoder setVertexBuffer:vb offset:0 atIndex:8];
-            [dev->encoder drawPrimitives:mpt vertexStart:0 vertexCount:vcnt];
-            dev->draw_count++;
-        }
+    uint32_t vcnt = 0;
+    MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, vcnt);
+    if (dev_bind_common_draw_state(dev, stride)) {
+        size_t vbytes = (size_t)vcnt * stride;
+        uint32_t voff = 0;
+        id<MTLBuffer> vb = dev_ring_alloc(dev, MEM_PTR(vdata), vbytes, voff);
+        [dev->encoder setVertexBuffer:vb offset:voff atIndex:8];
+        dev->enc_vb[0] = vb;
+        dev->enc_vb_off[0] = voff;
+        [dev->encoder drawPrimitives:mpt vertexStart:0 vertexCount:vcnt];
+        dev->draw_count++;
     }
     ret_stdcall(ctx, 5, 0);
 }
@@ -1745,19 +1894,20 @@ static void dev_DrawIndexedPrimitiveUP(CpuCtx* ctx) {
     if (prim_cnt == 0 || !vdata || !idata || !stride) { ret_stdcall(ctx, 9, 0); return; }
     dev->api_draw_calls++;
     debug_trace_draw(dev, "DIPUP", pt, prim_cnt, stride);
-    @autoreleasepool {
-        uint32_t icnt = 0;
-        MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, icnt);
-        if (dev_bind_common_draw_state(dev, stride)) {
-            bool is32 = (ifmt == D3DFMT_INDEX32);
-            size_t vbytes = (size_t)(min_v + num_v) * stride;
-            size_t ibytes = (size_t)icnt * (is32 ? 4 : 2);
-            id<MTLBuffer> vb = [dev->mtl_dev newBufferWithBytes:MEM_PTR(vdata) length:vbytes options:MTLResourceStorageModeShared];
-            id<MTLBuffer> ib = [dev->mtl_dev newBufferWithBytes:MEM_PTR(idata) length:ibytes options:MTLResourceStorageModeShared];
-            [dev->encoder setVertexBuffer:vb offset:0 atIndex:8];
-            [dev->encoder drawIndexedPrimitives:mpt indexCount:icnt indexType:(is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16) indexBuffer:ib indexBufferOffset:0];
-            dev->draw_count++;
-        }
+    uint32_t icnt = 0;
+    MTLPrimitiveType mpt = d3d9_prim_to_mtl(pt, prim_cnt, icnt);
+    if (dev_bind_common_draw_state(dev, stride)) {
+        bool is32 = (ifmt == D3DFMT_INDEX32);
+        size_t vbytes = (size_t)(min_v + num_v) * stride;
+        size_t ibytes = (size_t)icnt * (is32 ? 4 : 2);
+        uint32_t voff = 0, ioff = 0;
+        id<MTLBuffer> vb = dev_ring_alloc(dev, MEM_PTR(vdata), vbytes, voff);
+        id<MTLBuffer> ib = dev_ring_alloc(dev, MEM_PTR(idata), ibytes, ioff);
+        [dev->encoder setVertexBuffer:vb offset:voff atIndex:8];
+        dev->enc_vb[0] = vb;
+        dev->enc_vb_off[0] = voff;
+        [dev->encoder drawIndexedPrimitives:mpt indexCount:icnt indexType:(is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16) indexBuffer:ib indexBufferOffset:ioff];
+        dev->draw_count++;
     }
     ret_stdcall(ctx, 9, 0);
 }
@@ -1890,9 +2040,10 @@ static void dev_GetVertexShader(CpuCtx* ctx) {
 static void dev_SetVSConstF(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 256) {
+    if (data && start < 256 && cnt > 0) {
         uint32_t n = std::min(cnt, 256u - start);
         std::memcpy(&dev->vs_const_f[start * 4], MEM_PTR(data), n * 16);
+        dev->enc_vs_f_dirty = true;
     }
     ret_stdcall(ctx, 4, 0);
 }
@@ -1908,13 +2059,19 @@ static void dev_GetVSConstF(CpuCtx* ctx) {
 static void dev_SetVSConstI(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 16) std::memcpy(&dev->vs_const_i[start * 4], MEM_PTR(data), std::min(cnt, 16u - start) * 16);
+    if (data && start < 16 && cnt > 0) {
+        std::memcpy(&dev->vs_const_i[start * 4], MEM_PTR(data), std::min(cnt, 16u - start) * 16);
+        dev->enc_vs_i_dirty = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 static void dev_SetVSConstB(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 16) std::memcpy(&dev->vs_const_b[start], MEM_PTR(data), std::min(cnt, 16u - start) * 4);
+    if (data && start < 16 && cnt > 0) {
+        std::memcpy(&dev->vs_const_b[start], MEM_PTR(data), std::min(cnt, 16u - start) * 4);
+        dev->enc_vs_b_dirty = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 
@@ -1946,7 +2103,10 @@ static void dev_GetPixelShader(CpuCtx* ctx) {
 static void dev_SetPSConstF(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 256) std::memcpy(&dev->ps_const_f[start * 4], MEM_PTR(data), std::min(cnt, 256u - start) * 16);
+    if (data && start < 256 && cnt > 0) {
+        std::memcpy(&dev->ps_const_f[start * 4], MEM_PTR(data), std::min(cnt, 256u - start) * 16);
+        dev->enc_ps_f_dirty = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 static void dev_GetPSConstF(CpuCtx* ctx) {
@@ -1958,13 +2118,19 @@ static void dev_GetPSConstF(CpuCtx* ctx) {
 static void dev_SetPSConstI(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 16) std::memcpy(&dev->ps_const_i[start * 4], MEM_PTR(data), std::min(cnt, 16u - start) * 16);
+    if (data && start < 16 && cnt > 0) {
+        std::memcpy(&dev->ps_const_i[start * 4], MEM_PTR(data), std::min(cnt, 16u - start) * 16);
+        dev->enc_ps_i_dirty = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 static void dev_SetPSConstB(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
-    if (data && start < 16) std::memcpy(&dev->ps_const_b[start], MEM_PTR(data), std::min(cnt, 16u - start) * 4);
+    if (data && start < 16 && cnt > 0) {
+        std::memcpy(&dev->ps_const_b[start], MEM_PTR(data), std::min(cnt, 16u - start) * 4);
+        dev->enc_ps_b_dirty = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 
@@ -2229,6 +2395,9 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     dev->mtl_queue = [dev->mtl_dev newCommandQueue];
     g_active_d3d9_dev = dev;
     d3d9_init_binary_archive(dev);
+    for (int i = 0; i < 3; i++) {
+        dev->ring_buf[i] = [dev->mtl_dev newBufferWithLength:D3D9Device::kRingSize options:MTLResourceStorageModeShared];
+    }
 
     if (g_sdl_metal_view) {
         dev->metal_layer = (__bridge CAMetalLayer*)SDL_Metal_GetLayer(g_sdl_metal_view);
@@ -2236,7 +2405,7 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
         dev->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (srgb) { dev->metal_layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
-        dev->metal_layer.framebufferOnly = NO;
+        dev->metal_layer.framebufferOnly = (std::getenv("SCIT_CAPTURE_DIR") == nullptr) ? YES : NO;
         dev->metal_layer.drawableSize = CGSizeMake(w, h);
     }
 

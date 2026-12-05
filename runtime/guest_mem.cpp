@@ -354,8 +354,37 @@ uint32_t guest_write_wstr(uint32_t dst_va, uint32_t max_chars, const std::string
     return n;
 }
 
+// Cached lowercase directory listings for read-only game asset directories
+static std::mutex g_dir_cache_mtx;
+static std::unordered_map<std::string, std::unordered_map<std::string, std::string>> g_dir_cache;
+
+static bool lookup_dir_cached(const std::string& dir, const std::string& comp_low, std::string& out_exact) {
+    std::lock_guard<std::mutex> lk(g_dir_cache_mtx);
+    auto it = g_dir_cache.find(dir);
+    if (it == g_dir_cache.end()) {
+        std::unordered_map<std::string, std::string> entries;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (struct dirent* ent = readdir(d)) {
+                std::string ename = ent->d_name;
+                std::string elow = ename;
+                for (char& c : elow) c = (char)std::tolower((unsigned char)c);
+                entries.emplace(std::move(elow), std::move(ename));
+            }
+            closedir(d);
+        }
+        it = g_dir_cache.emplace(dir, std::move(entries)).first;
+    }
+    auto eit = it->second.find(comp_low);
+    if (eit != it->second.end()) {
+        out_exact = eit->second;
+        return true;
+    }
+    return false;
+}
+
 // Case-insensitive path resolution inside a directory
 static std::string resolve_case_insensitive(const std::string& base, const std::string& rel) {
+    bool use_cache = (!g_game_dir.empty() && base == g_game_dir);
     std::string cur = base;
     size_t pos = 0;
     while (pos < rel.size()) {
@@ -368,6 +397,20 @@ static std::string resolve_case_insensitive(const std::string& base, const std::
         if (comp == "..") {
             size_t sl = cur.find_last_of('/');
             if (sl != std::string::npos && sl > 0) cur = cur.substr(0, sl);
+            continue;
+        }
+        if (use_cache) {
+            std::string comp_low = comp;
+            for (char& c : comp_low) c = (char)std::tolower((unsigned char)c);
+            std::string matched;
+            if (lookup_dir_cached(cur, comp_low, matched)) {
+                cur = cur + "/" + matched;
+            } else {
+                // Missing component in read-only game dir; return direct path immediately
+                cur = cur + "/" + comp;
+                if (pos < rel.size()) cur += "/" + rel.substr(pos);
+                return cur;
+            }
             continue;
         }
         std::string exact = cur + "/" + comp;

@@ -295,6 +295,18 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
     if (max_color_out < 1) max_color_out = 1;
     out.num_color_outputs = max_color_out;
 
+    // Compute a deterministic 64-bit hash of the D3D9 bytecode so each shader gets a unique
+    // Metal entry point name (preventing MTLBinaryArchive function-name collisions).
+    uint64_t bc_hash = 14695981039346656037ull;
+    const uint8_t* bc_bytes = (const uint8_t*)tokens;
+    for (size_t i = 0; i < pos * sizeof(uint32_t); i++) {
+        bc_hash ^= bc_bytes[i];
+        bc_hash *= 1099511628211ull;
+    }
+    char unique_entry[48];
+    std::snprintf(unique_entry, sizeof(unique_entry), "%s_%016llx",
+                  out.is_pixel ? "ps" : "vs", (unsigned long long)bc_hash);
+
     // Emit MSL header + structs
     std::ostringstream os;
     os << "#include <metal_stdlib>\nusing namespace metal;\n\n";
@@ -307,7 +319,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
     os << "};\n\n";
 
     if (!out.is_pixel) {
-        out.entry_name = "vs_main";
+        out.entry_name = unique_entry;
         os << "struct VSIn {\n";
         std::set<int> used_attrs;
         for (const auto& kv : vs_inputs) {
@@ -319,7 +331,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
         }
         os << "};\n\n";
 
-        os << "vertex VSOut vs_main(VSIn vin [[stage_in]],\n";
+        os << "vertex VSOut " << out.entry_name << "(VSIn vin [[stage_in]],\n";
         os << "    constant float4* c [[buffer(0)]],\n";
         os << "    constant int4* ci [[buffer(1)]],\n";
         os << "    constant uint* cb [[buffer(2)]]";
@@ -340,7 +352,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
             if (vs_inputs.count(i)) os << "    float4 v_" << i << " = vin.v" << i << ";\n";
         }
     } else {
-        out.entry_name = "ps_main";
+        out.entry_name = unique_entry;
         os << "struct PSOut {\n";
         for (int i = 0; i < max_color_out; i++) {
             os << "    float4 c" << i << " [[color(" << i << ")]];\n";
@@ -348,7 +360,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
         if (out.writes_depth) os << "    float depth [[depth(any)]];\n";
         os << "};\n\n";
 
-        os << "fragment PSOut ps_main(VSOut pin [[stage_in]],\n";
+        os << "fragment PSOut " << out.entry_name << "(VSOut pin [[stage_in]],\n";
         os << "    bool is_front [[front_facing]],\n";
         os << "    constant float4* c [[buffer(0)]],\n";
         os << "    constant int4* ci [[buffer(1)]],\n";

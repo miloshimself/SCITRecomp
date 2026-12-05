@@ -27,9 +27,40 @@ static uint32_t ensure_cstr(uint32_t& slot, const char* s) {
     return slot;
 }
 
+// Fold common UTF-8 Latin diacritics to ASCII because the game's bitmap font omits Latin Extended glyphs
+static std::string fold_latin_ascii(const std::string& s) {
+    static const struct { const char* utf8; const char* ascii; } kMap[] = {
+        {"š","s"},{"Š","S"},{"č","c"},{"Č","C"},{"ć","c"},{"Ć","C"},{"ž","z"},{"Ž","Z"},{"đ","d"},{"Đ","D"},
+        {"á","a"},{"à","a"},{"ä","a"},{"â","a"},{"ã","a"},{"å","a"},{"Á","A"},{"À","A"},{"Ä","A"},{"Â","A"},
+        {"é","e"},{"è","e"},{"ë","e"},{"ê","e"},{"É","E"},{"È","E"},{"Ë","E"},{"Ê","E"},
+        {"í","i"},{"ì","i"},{"ï","i"},{"î","i"},{"Í","I"},{"Ì","I"},{"Ï","I"},{"Î","I"},
+        {"ó","o"},{"ò","o"},{"ö","o"},{"ô","o"},{"õ","o"},{"ø","o"},{"Ó","O"},{"Ò","O"},{"Ö","O"},{"Ô","O"},
+        {"ú","u"},{"ù","u"},{"ü","u"},{"û","u"},{"Ú","U"},{"Ù","U"},{"Ü","U"},{"Û","U"},
+        {"ñ","n"},{"Ñ","N"},{"ý","y"},{"ÿ","y"},{"Ý","Y"},{"ł","l"},{"Ł","L"},{"ń","n"},{"Ń","N"},{"ś","s"},{"Ś","S"},{"ź","z"},{"Ź","Z"},{"ż","z"},{"Ż","Z"},
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { out.push_back((char)c); i++; continue; }
+        bool matched = false;
+        for (const auto& kv : kMap) {
+            size_t len = std::strlen(kv.utf8);
+            if (i + len <= s.size() && std::memcmp(s.data() + i, kv.utf8, len) == 0) {
+                out += kv.ascii;
+                i += len;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) { out.push_back((char)c); i++; }
+    }
+    return out;
+}
+
 static std::string resolve_player_name() {
     if (const char* env = std::getenv("SCIT_PLAYER_NAME")) {
-        if (env[0] != '\0') return std::string(env);
+        if (env[0] != '\0') return fold_latin_ascii(env);
     }
     if (!g_save_dir.empty()) {
         std::ifstream f(g_save_dir + "/player_name.txt");
@@ -41,7 +72,7 @@ static std::string resolve_player_name() {
             size_t start = line.find_first_not_of(" \t");
             if (start != std::string::npos) {
                 line = line.substr(start);
-                if (!line.empty()) return line;
+                if (!line.empty()) return fold_latin_ascii(line);
             }
         }
     }
@@ -50,12 +81,12 @@ static std::string resolve_player_name() {
             std::string full(pw->pw_gecos);
             size_t comma = full.find(',');
             if (comma != std::string::npos) full.resize(comma);
-            if (!full.empty()) return full;
+            if (!full.empty()) return fold_latin_ascii(full);
         }
-        if (pw->pw_name && pw->pw_name[0] != '\0') return std::string(pw->pw_name);
+        if (pw->pw_name && pw->pw_name[0] != '\0') return fold_latin_ascii(pw->pw_name);
     }
     if (const char* u = std::getenv("USER")) {
-        if (u[0] != '\0') return std::string(u);
+        if (u[0] != '\0') return fold_latin_ascii(u);
     }
     return "Santa";
 }

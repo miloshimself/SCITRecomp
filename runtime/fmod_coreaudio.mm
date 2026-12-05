@@ -103,97 +103,76 @@ static SInt64 mem_audio_size_proc(void* client) {
     return (SInt64)((MemAudioRead*)client)->size;
 }
 
-static bool decode_audio_to_stereo_f32(const uint8_t* data, size_t size, std::vector<float>& out_pcm) {
-    if (!data || size < 16) return false;
-
-    // Fast path for uncompressed 16-bit PCM WAV at 44100 Hz (avoids AudioToolbox graph setup overhead)
-    if (size >= 44 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0) {
-        uint16_t audio_fmt = 0, ch = 0, bits = 0;
-        uint32_t rate = 0;
-        const uint8_t* pcm_ptr = nullptr;
-        uint32_t pcm_bytes = 0;
-        size_t pos = 12;
-        while (pos + 8 <= size) {
-            uint32_t csz = 0;
-            std::memcpy(&csz, data + pos + 4, 4);
-            if (pos + 8 + csz > size) break;
-            if (std::memcmp(data + pos, "fmt ", 4) == 0 && csz >= 16) {
-                std::memcpy(&audio_fmt, data + pos + 8, 2);
-                std::memcpy(&ch,        data + pos + 10, 2);
-                std::memcpy(&rate,      data + pos + 12, 4);
-                std::memcpy(&bits,      data + pos + 22, 2);
-            } else if (std::memcmp(data + pos, "data", 4) == 0) {
-                pcm_ptr = data + pos + 8;
-                pcm_bytes = csz;
-                break;
-            }
-            pos += 8 + csz + (csz & 1u);
+// Fast path for uncompressed 8/16-bit PCM WAV (any sample rate, mono or stereo)
+static bool try_fast_decode_pcm_wav(const uint8_t* data, size_t size, std::vector<float>& out_pcm) {
+    if (!data || size < 44) return false;
+    if (std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0) return false;
+    uint16_t audio_fmt = 0, ch = 0, bits = 0;
+    uint32_t rate = 0;
+    const uint8_t* pcm_ptr = nullptr;
+    uint32_t pcm_bytes = 0;
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        uint32_t csz = 0;
+        std::memcpy(&csz, data + pos + 4, 4);
+        if (pos + 8 + csz > size) break;
+        if (std::memcmp(data + pos, "fmt ", 4) == 0 && csz >= 16) {
+            std::memcpy(&audio_fmt, data + pos + 8, 2);
+            std::memcpy(&ch,        data + pos + 10, 2);
+            std::memcpy(&rate,      data + pos + 12, 4);
+            std::memcpy(&bits,      data + pos + 22, 2);
+        } else if (std::memcmp(data + pos, "data", 4) == 0) {
+            pcm_ptr = data + pos + 8;
+            pcm_bytes = csz;
+            break;
         }
-        if (audio_fmt == 1 && bits == 16 && rate == 44100 && (ch == 1 || ch == 2) && pcm_ptr && pcm_bytes >= (uint32_t)(ch * 2)) {
-            uint32_t frames = pcm_bytes / (ch * 2u);
-            out_pcm.resize((size_t)frames * 2u);
-            const int16_t* s = (const int16_t*)pcm_ptr;
-            constexpr float kInv = 1.0f / 32768.0f;
-            if (ch == 2) {
-                for (uint32_t i = 0; i < frames * 2u; i++) out_pcm[i] = (float)s[i] * kInv;
-            } else {
-                for (uint32_t i = 0; i < frames; i++) {
-                    float v = (float)s[i] * kInv;
-                    out_pcm[i * 2 + 0] = v;
-                    out_pcm[i * 2 + 1] = v;
-                }
-            }
-            return true;
+        pos += 8 + csz + (csz & 1u);
+    }
+    if (audio_fmt != 1 || (bits != 16 && bits != 8) || (ch != 1 && ch != 2) || rate < 8000 || rate > 96000) return false;
+    uint32_t bpf = (uint32_t)ch * (bits / 8u);
+    if (!pcm_ptr || pcm_bytes < bpf) return false;
+    uint32_t in_frames = pcm_bytes / bpf;
+
+    auto read_sample = [&](uint32_t frame, uint32_t c) -> float {
+        if (bits == 16) {
+            int16_t v;
+            std::memcpy(&v, pcm_ptr + ((size_t)frame * ch + c) * 2u, 2);
+            return (float)v * (1.0f / 32768.0f);
         }
+        return ((float)pcm_ptr[(size_t)frame * ch + c] - 128.0f) * (1.0f / 128.0f);
+    };
+
+    if (rate == 44100 && bits == 16) {
+        out_pcm.resize((size_t)in_frames * 2u);
+        const int16_t* s = (const int16_t*)pcm_ptr;
+        constexpr float kInv = 1.0f / 32768.0f;
+        if (ch == 2) {
+            for (uint32_t i = 0; i < in_frames * 2u; i++) out_pcm[i] = (float)s[i] * kInv;
+        } else {
+            for (uint32_t i = 0; i < in_frames; i++) {
+                float v = (float)s[i] * kInv;
+                out_pcm[i * 2 + 0] = v;
+                out_pcm[i * 2 + 1] = v;
+            }
+        }
+        return true;
     }
 
-    MemAudioRead mr{data, size};
-    AudioFileID afid = nullptr;
-    AudioFileTypeID hint = 0;
-    if (std::memcmp(data, "RIFF", 4) == 0) hint = kAudioFileWAVEType;
-    else if (std::memcmp(data, "ID3", 3) == 0 || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)) hint = kAudioFileMP3Type;
-
-    OSStatus st = AudioFileOpenWithCallbacks(&mr, mem_audio_read_proc, nullptr, mem_audio_size_proc, nullptr, hint, &afid);
-    if (st != noErr || !afid) {
-        st = AudioFileOpenWithCallbacks(&mr, mem_audio_read_proc, nullptr, mem_audio_size_proc, nullptr, 0, &afid);
-        if (st != noErr || !afid) return false;
+    uint32_t out_frames = (uint32_t)std::max<uint64_t>(1u, ((uint64_t)in_frames * 44100u + rate / 2u) / rate);
+    out_pcm.resize((size_t)out_frames * 2u);
+    double step = (double)rate / 44100.0;
+    for (uint32_t i = 0; i < out_frames; i++) {
+        double src_pos = (double)i * step;
+        uint32_t idx0 = (uint32_t)src_pos;
+        if (idx0 >= in_frames) idx0 = in_frames - 1;
+        uint32_t idx1 = (idx0 + 1 < in_frames) ? (idx0 + 1) : idx0;
+        float frac = (float)(src_pos - (double)idx0);
+        float l = read_sample(idx0, 0) * (1.0f - frac) + read_sample(idx1, 0) * frac;
+        float r = (ch == 2) ? (read_sample(idx0, 1) * (1.0f - frac) + read_sample(idx1, 1) * frac) : l;
+        out_pcm[i * 2 + 0] = l;
+        out_pcm[i * 2 + 1] = r;
     }
-
-    ExtAudioFileRef ext = nullptr;
-    st = ExtAudioFileWrapAudioFileID(afid, false, &ext);
-    if (st != noErr || !ext) { AudioFileClose(afid); return false; }
-
-    AudioStreamBasicDescription dst_fmt = {};
-    dst_fmt.mSampleRate = 44100.0;
-    dst_fmt.mFormatID = kAudioFormatLinearPCM;
-    dst_fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    dst_fmt.mBitsPerChannel = 32;
-    dst_fmt.mChannelsPerFrame = 2;
-    dst_fmt.mBytesPerFrame = 8;
-    dst_fmt.mFramesPerPacket = 1;
-    dst_fmt.mBytesPerPacket = 8;
-    ExtAudioFileSetProperty(ext, kExtAudioFileProperty_ClientDataFormat, sizeof(dst_fmt), &dst_fmt);
-
-    const UInt32 kChunkFrames = 4096;
-    std::vector<float> tmp(kChunkFrames * 2);
-    out_pcm.clear();
-
-    while (true) {
-        AudioBufferList abl;
-        abl.mNumberBuffers = 1;
-        abl.mBuffers[0].mNumberChannels = 2;
-        abl.mBuffers[0].mDataByteSize = kChunkFrames * 8;
-        abl.mBuffers[0].mData = tmp.data();
-        UInt32 frames = kChunkFrames;
-        st = ExtAudioFileRead(ext, &frames, &abl);
-        if (st != noErr || frames == 0) break;
-        out_pcm.insert(out_pcm.end(), tmp.begin(), tmp.begin() + frames * 2);
-        if (out_pcm.size() > 44100u * 2u * 600u) break; // safety cap 10 min
-    }
-
-    ExtAudioFileDispose(ext);
-    AudioFileClose(afid);
-    return !out_pcm.empty();
+    return true;
 }
 
 static void decode_audio_async_into_sound(FmodSound* snd, std::vector<uint8_t> raw) {
@@ -236,6 +215,24 @@ static void decode_audio_async_into_sound(FmodSound* snd, std::vector<uint8_t> r
     dst_fmt.mFramesPerPacket = 1;
     dst_fmt.mBytesPerPacket = 8;
     ExtAudioFileSetProperty(ext, kExtAudioFileProperty_ClientDataFormat, sizeof(dst_fmt), &dst_fmt);
+
+    // Pre-reserve output PCM capacity so appending chunks never triggers a giant realloc while holding g_fmod.mtx
+    {
+        SInt64 src_frames = 0;
+        UInt32 prop_sz = sizeof(src_frames);
+        AudioStreamBasicDescription src_fmt = {};
+        UInt32 fmt_sz = sizeof(src_fmt);
+        if (ExtAudioFileGetProperty(ext, kExtAudioFileProperty_FileLengthFrames, &prop_sz, &src_frames) == noErr && src_frames > 0) {
+            double ratio = 1.0;
+            if (ExtAudioFileGetProperty(ext, kExtAudioFileProperty_FileDataFormat, &fmt_sz, &src_fmt) == noErr && src_fmt.mSampleRate > 0) {
+                ratio = 44100.0 / src_fmt.mSampleRate;
+            }
+            size_t est_frames = (size_t)((double)src_frames * ratio) + 32768u;
+            if (est_frames > 44100u * 600u) est_frames = 44100u * 600u;
+            std::lock_guard<std::mutex> lk(g_fmod.mtx);
+            snd->pcm.reserve(est_frames * 2u);
+        }
+    }
 
     const UInt32 kChunkFrames = 16384; // ~0.37s per chunk
     std::vector<float> tmp(kChunkFrames * 2);
@@ -479,16 +476,17 @@ static void fmod_sys_createSound(CpuCtx* ctx) {
     bool async_decode = false;
     if (fmod_load_sound_bytes(ctx, nd, mode, ex, raw, nm)) {
         snd->name = nm;
-        if ((mode & FMOD_CREATESTREAM) || raw.size() > (256u << 10)) {
-            snd->decoding = true;
-            async_decode = true;
-        } else if (decode_audio_to_stereo_f32(raw.data(), raw.size(), snd->pcm)) {
+        if (!(mode & FMOD_CREATESTREAM) && raw.size() <= (256u << 10) && try_fast_decode_pcm_wav(raw.data(), raw.size(), snd->pcm)) {
             snd->length_samples = (uint32_t)(snd->pcm.size() / 2);
             static int log_cnt = 0;
             if (log_cnt++ < 15) {
                 std::printf("[fmod_coreaudio] Decoded sound '%s' (%zu bytes -> %u frames)\n",
                             nm.c_str(), raw.size(), snd->length_samples);
             }
+        } else {
+            // Decode compressed/MP3/streamed audio asynchronously on a worker thread so boot & gameplay never hitch
+            snd->decoding = true;
+            async_decode = true;
         }
     }
     {
@@ -522,6 +520,17 @@ static void fmod_sys_playSound(CpuCtx* ctx) {
         ch->group = (git != g_fmod.groups.end()) ? git->second : g_fmod.master_group;
         ch->paused = (paused != 0);
         ch->playing = (ch->sound != nullptr && (ch->sound->length_samples > 0 || ch->sound->decoding));
+        // Periodically prune finished non-looping channels so the CoreAudio mixer stays fast over long sessions
+        if (g_fmod.channels.size() > 96) {
+            for (auto it = g_fmod.channels.begin(); it != g_fmod.channels.end() && g_fmod.channels.size() > 48; ) {
+                if (!it->second->playing && !it->second->looping) {
+                    delete it->second;
+                    it = g_fmod.channels.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         g_fmod.channels[ch->guest_handle] = ch;
     }
     if (out_ch) MEM32(out_ch) = ch->guest_handle;

@@ -20,57 +20,58 @@ Static recompilation of *Santa Claus in Trouble HD* (2020) running natively on A
 
 ---
 
-## Requirements
+## Quick Install
 
-- macOS on Apple Silicon (`arm64`) with Xcode Command Line Tools (`clang` / `clang++`)
-- [Homebrew](https://brew.sh/) packages: `capstone` and `sdl2`
+You only need macOS on Apple Silicon (`arm64`), [Homebrew](https://brew.sh/), and your own copy of the 2020 Windows release of *Santa Claus in Trouble HD*.
 
 ```bash
-brew install capstone sdl2
+git clone https://github.com/miloshimself/SCITRecomp.git
+cd SCITRecomp
+./install.sh
+```
+
+`install.sh` handles everything automatically:
+1. Checks for Xcode Command Line Tools and installs `capstone` + `sdl2` via Homebrew if missing.
+2. Auto-detects your `Santa Claus in Trouble` folder — or opens a native macOS Finder picker so you can select it.
+3. Lifts the Windows binaries into native Apple Silicon code and builds **`Santa Claus in Trouble HD.app`** (complete with the original icon and bundled SDL2/SDL3 libraries — zero Homebrew runtime dependency).
+4. Optionally bundles the game data inside the `.app` (fully self-contained) and installs it straight into `/Applications`.
+
+You can also pass your game folder directly:
+
+```bash
+./install.sh "/path/to/Santa Claus in Trouble"
 ```
 
 ---
 
-## Build & Run
+## Manual Build (Developers)
 
-Place your original Windows game folder (`Santa Claus in Trouble/`) next to this repository (or pass its path via `GAME_DIR` / command-line argument):
-
-```text
-parent-dir/
-├── Santa Claus in Trouble/   # Original Windows game files (read-only)
-└── SCITRecomp/               # This repository
-```
-
-Then build and launch:
+If you prefer running each build step yourself:
 
 ```bash
+brew install capstone sdl2
 cd SCITRecomp
 
 # 1. Build the static recompiler
 make recompiler
 
 # 2. Lift all 6 x86-32 PE binaries into C11 shards under generated/
-make lift
+make lift GAME_DIR="/path/to/Santa Claus in Trouble"
 
 # 3. Compile lifted shards (-O1) + native runtime (-O2) and link ARM64 Mach-O binary
-make -j10 link
+make -j$(sysctl -n hw.ncpu) link
 
-# 4. Run natively on Apple Silicon Metal!
+# 4. Run directly or package into a macOS .app bundle
 make run
+make app               # Lightweight BYOC .app (~45 MB; auto-finds game folder or opens a folder picker)
+make app-standalone    # Self-contained .app with game data bundled inside Contents/Resources/GameData/
 ```
 
-You can also run the built binary directly from anywhere inside the repo — it auto-detects `Santa Claus in Trouble/`, or accepts an explicit path:
-
-```bash
-./build/SantaClausInTrouble_arm64
-./build/SantaClausInTrouble_arm64 "/path/to/Santa Claus in Trouble"
-```
-
-> **Tip:** For fast runtime-only iteration while hacking on `recompiler/`, pass `GEN_OPT=-O0` to `make -j10 GEN_OPT=-O0 link` (compiles the 70 lifted C shards in ~15 seconds instead of ~5 minutes at `-O1`).
+> **Tip:** For fast iteration while hacking on `recompiler/`, pass `GEN_OPT=-O0` to `make -j$(sysctl -n hw.ncpu) GEN_OPT=-O0 link`.
 
 ---
 
 ## Caches & Save Data
 
 - **Metal PSO Cache**: `~/Library/Caches/SantaClausInTroubleRecomp/pso_cache.metallib` (automatically saved and reused across runs to eliminate shader/PSO compilation stutters).
-- **Save Data**: Stored inside the mapped local save directory without modifying original game `.pak` archives.
+- **Logs & Save Data**: Runtime logs (`log.txt`) are written to `~/Library/Application Support/SantaClausInTrouble/` so signed `.app` bundles stay read-only and original game `.pak` archives are never modified.

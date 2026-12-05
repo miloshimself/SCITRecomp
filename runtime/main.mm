@@ -34,31 +34,70 @@ int main(int argc, char** argv) {
     sigaction(SIGBUS,  &sa, nullptr);
     @autoreleasepool {
         namespace fs = std::filesystem;
-        std::string game_dir = (argc >= 2) ? argv[1] : "";
+        std::string game_dir;
+        if (argc >= 2 && std::strncmp(argv[1], "-psn_", 5) != 0) {
+            game_dir = argv[1];
+        }
         auto has_exe = [](const fs::path& p) {
             std::error_code ec;
-            return fs::exists(p / "SantaClausInTrouble.exe", ec);
+            return !p.empty() && fs::exists(p / "SantaClausInTrouble.exe", ec);
         };
-        if (game_dir.empty() || !has_exe(game_dir)) {
-            std::vector<fs::path> candidates = {
-                "Santa Claus in Trouble",
-                "../Santa Claus in Trouble",
-                "../../Santa Claus in Trouble",
-            };
+        if (!has_exe(game_dir)) {
+            std::vector<fs::path> candidates;
             char exe_buf[4096];
             uint32_t exe_sz = sizeof(exe_buf);
+            fs::path ed;
             if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
                 std::error_code ec;
-                fs::path ed = fs::weakly_canonical(exe_buf, ec).parent_path();
+                ed = fs::weakly_canonical(exe_buf, ec).parent_path();
+                // 1. Self-contained .app bundle: Contents/Resources/GameData
+                candidates.push_back(ed / "../Resources/GameData");
+            }
+            // 2. Previously selected path remembered via NSUserDefaults
+            NSString* saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"GameDataPath"];
+            if (saved && [saved length] > 0) {
+                candidates.push_back(fs::path([saved UTF8String]));
+            }
+            // 3. Relative to working directory and executable / .app bundle parents
+            candidates.push_back("Santa Claus in Trouble");
+            candidates.push_back("../Santa Claus in Trouble");
+            candidates.push_back("../../Santa Claus in Trouble");
+            if (!ed.empty()) {
                 candidates.push_back(ed / "Santa Claus in Trouble");
                 candidates.push_back(ed / "../Santa Claus in Trouble");
                 candidates.push_back(ed / "../../Santa Claus in Trouble");
+                candidates.push_back(ed / "../../../Santa Claus in Trouble");
+                candidates.push_back(ed / "../../../../Santa Claus in Trouble");
+                candidates.push_back(ed / "../../../../../Santa Claus in Trouble");
             }
+            game_dir.clear();
             for (const auto& c : candidates) {
                 if (has_exe(c)) {
                     std::error_code ec;
                     game_dir = fs::weakly_canonical(c, ec).string();
                     break;
+                }
+            }
+            // 4. Native macOS folder picker when launched as a standalone .app without bundled GameData
+            if (game_dir.empty()) {
+                [NSApplication sharedApplication];
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+                [NSApp activateIgnoringOtherApps:YES];
+                NSOpenPanel* panel = [NSOpenPanel openPanel];
+                panel.title = @"Locate Santa Claus in Trouble HD";
+                panel.message = @"Select your original \"Santa Claus in Trouble\" folder containing SantaClausInTrouble.exe and the .pak files.";
+                panel.prompt = @"Select Game Folder";
+                panel.canChooseFiles = NO;
+                panel.canChooseDirectories = YES;
+                panel.allowsMultipleSelection = NO;
+                if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                    std::string picked = [[panel.URL path] UTF8String];
+                    if (has_exe(picked)) {
+                        game_dir = picked;
+                        [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithUTF8String:game_dir.c_str()]
+                                                                  forKey:@"GameDataPath"];
+                        [[NSUserDefaults standardUserDefaults] synchronize];
+                    }
                 }
             }
         }

@@ -404,6 +404,48 @@ static std::string resolve_case_insensitive(const std::string& base, const std::
 std::string win_path_to_host(const std::string& win_path) {
     std::string p = win_path;
     for (char& c : p) if (c == '\\') c = '/';
+    // Route writable runtime files (log.txt, useroptions.bin, savegame*.bin) into
+    // ~/Library/Application Support/SantaClausInTrouble so signed .app bundles stay immutable
+    // and saves survive app rebuilds.
+    {
+        std::string tail = p;
+        if (tail.size() >= 2 && std::isalpha((unsigned char)tail[0]) && tail[1] == ':') {
+            tail = tail.substr(2);
+        }
+        size_t slash = tail.rfind('/');
+        std::string base = (slash == std::string::npos) ? tail : tail.substr(slash + 1);
+        std::string low = base;
+        for (char& c : low) c = (char)std::tolower((unsigned char)c);
+        bool is_log  = (low == "log.txt");
+        bool is_opts = (low == "useroptions.bin");
+        bool is_save = (low.size() >= 12 && low.rfind("savegame", 0) == 0 &&
+                        low.compare(low.size() - 4, 4, ".bin") == 0);
+        if (is_log || is_opts || is_save) {
+            std::string dst = g_save_dir + "/" + base;
+            // One-time migration if user already has a save/options file in g_game_dir
+            if (!is_log && !g_game_dir.empty()) {
+                struct stat st_dst;
+                if (stat(dst.c_str(), &st_dst) != 0) {
+                    std::string src = resolve_case_insensitive(g_game_dir, base);
+                    struct stat st_src;
+                    if (stat(src.c_str(), &st_src) == 0 && S_ISREG(st_src.st_mode)) {
+                        FILE* fi = std::fopen(src.c_str(), "rb");
+                        FILE* fo = fi ? std::fopen(dst.c_str(), "wb") : nullptr;
+                        if (fi && fo) {
+                            char buf[4096];
+                            size_t n;
+                            while ((n = std::fread(buf, 1, sizeof(buf), fi)) > 0) {
+                                std::fwrite(buf, 1, n, fo);
+                            }
+                        }
+                        if (fo) std::fclose(fo);
+                        if (fi) std::fclose(fi);
+                    }
+                }
+            }
+            return dst;
+        }
+    }
     // Strip any Windows drive prefix like "C:" or "D:" (handles "C:/game/...", "C:./...", "C:data.pak")
     if (p.size() >= 2 && std::isalpha((unsigned char)p[0]) && p[1] == ':') {
         std::string rest = p.substr(2);

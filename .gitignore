@@ -1,6 +1,7 @@
 # Build outputs and lifted game code (derived from user's own game binaries)
 build/
 generated/
+*.app/
 
 # Original game assets (bring-your-own-copy — never commit!)
 Santa Claus in Trouble/

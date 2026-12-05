@@ -1,9 +1,10 @@
 CXX      = clang++
 CC       = clang
-CAPSTONE_CFLAGS = -I/opt/homebrew/opt/capstone/include
-CAPSTONE_LIBS   = -L/opt/homebrew/opt/capstone/lib -lcapstone
-SDL2_CFLAGS     = -I/opt/homebrew/include/SDL2 -D_THREAD_SAFE
-SDL2_LIBS       = -L/opt/homebrew/lib -lSDL2
+BREW_PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
+CAPSTONE_CFLAGS = -I$(BREW_PREFIX)/opt/capstone/include -I$(BREW_PREFIX)/include
+CAPSTONE_LIBS   = -L$(BREW_PREFIX)/opt/capstone/lib -L$(BREW_PREFIX)/lib -lcapstone
+SDL2_CFLAGS     = -I$(BREW_PREFIX)/include/SDL2 -I$(BREW_PREFIX)/opt/sdl2/include/SDL2 -I$(BREW_PREFIX)/opt/sdl2-compat/include/SDL2 -D_THREAD_SAFE
+SDL2_LIBS       = -L$(BREW_PREFIX)/lib -lSDL2
 
 FRAMEWORKS = -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework CoreAudio -framework ImageIO -framework CoreGraphics -framework CoreFoundation
 
@@ -17,7 +18,7 @@ RT_OBJS = $(patsubst runtime/%.cpp,build/rt_obj/%.o,$(RT_CPP_SRCS)) $(patsubst r
 GEN_SRCS = $(wildcard generated/shard_*.c) generated/recomp_registry.c
 GEN_OBJS = $(patsubst generated/%.c,build/gen_obj/%.o,$(GEN_SRCS))
 
-.PHONY: all recompiler lift runtime link run clean
+.PHONY: all recompiler lift runtime link run app app-standalone clean
 
 all: link
 
@@ -54,6 +55,12 @@ build/SantaClausInTrouble_arm64: $(RT_OBJS) $(GEN_OBJS)
 
 run: build/SantaClausInTrouble_arm64
 	./build/SantaClausInTrouble_arm64 "$(GAME_DIR)"
+
+app: build/SantaClausInTrouble_arm64
+	./scripts/build_app.sh build/SantaClausInTrouble_arm64 "$(GAME_DIR)" "build/Santa Claus in Trouble HD.app"
+
+app-standalone: build/SantaClausInTrouble_arm64
+	./scripts/build_app.sh build/SantaClausInTrouble_arm64 "$(GAME_DIR)" "build/Santa Claus in Trouble HD.app" --standalone
 
 clean:
 	rm -rf build generated

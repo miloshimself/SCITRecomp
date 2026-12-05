@@ -1,28 +1,203 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <unordered_map>
 #include <string>
+#include <vector>
+#include <unistd.h>
+#include <pwd.h>
 
 static uint32_t g_str_english = 0;
+static uint32_t g_str_empty   = 0;
 static uint32_t g_str_player  = 0;
 static uint32_t g_steam_counter = 1;
 
+static uint8_t g_avatar_rgba[32 * 32 * 4];
+static bool    g_avatar_loaded = false;
+static bool    g_avatar_tried  = false;
+
 static uint32_t ensure_cstr(uint32_t& slot, const char* s) {
     if (!slot) {
-        slot = guest_alloc_static(64);
-        guest_write_cstr(slot, 64, s);
+        slot = guest_alloc_static(128);
+        guest_write_cstr(slot, 128, s);
     }
     return slot;
 }
 
+static std::string resolve_player_name() {
+    if (const char* env = std::getenv("SCIT_PLAYER_NAME")) {
+        if (env[0] != '\0') return std::string(env);
+    }
+    if (!g_save_dir.empty()) {
+        std::ifstream f(g_save_dir + "/player_name.txt");
+        std::string line;
+        if (std::getline(f, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            size_t start = line.find_first_not_of(" \t");
+            if (start != std::string::npos) {
+                line = line.substr(start);
+                if (!line.empty()) return line;
+            }
+        }
+    }
+    if (struct passwd* pw = getpwuid(getuid())) {
+        if (pw->pw_gecos && pw->pw_gecos[0] != '\0') {
+            std::string full(pw->pw_gecos);
+            size_t comma = full.find(',');
+            if (comma != std::string::npos) full.resize(comma);
+            if (!full.empty()) return full;
+        }
+        if (pw->pw_name && pw->pw_name[0] != '\0') return std::string(pw->pw_name);
+    }
+    if (const char* u = std::getenv("USER")) {
+        if (u[0] != '\0') return std::string(u);
+    }
+    return "Santa";
+}
+
+// Extract the native 32x32 RT_ICON from SantaClausInTrouble.exe into top-down RGBA8
+static bool load_exe_avatar_32x32() {
+    if (g_avatar_tried) return g_avatar_loaded;
+    g_avatar_tried = true;
+    if (g_game_dir.empty()) return false;
+
+    std::string exe_path = g_game_dir + "/SantaClausInTrouble.exe";
+    FILE* f = std::fopen(exe_path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    long fsz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (fsz < 0x100 || fsz > 64 * 1024 * 1024) { std::fclose(f); return false; }
+    std::vector<uint8_t> data((size_t)fsz);
+    if (std::fread(data.data(), 1, data.size(), f) != data.size()) { std::fclose(f); return false; }
+    std::fclose(f);
+
+    auto rd16 = [&](size_t off) -> uint16_t {
+        if (off + 2 > data.size()) return 0;
+        uint16_t v; std::memcpy(&v, data.data() + off, 2); return v;
+    };
+    auto rd32 = [&](size_t off) -> uint32_t {
+        if (off + 4 > data.size()) return 0;
+        uint32_t v; std::memcpy(&v, data.data() + off, 4); return v;
+    };
+
+    uint32_t pe = rd32(0x3C);
+    if (pe + 24 + 120 > data.size() || std::memcmp(data.data() + pe, "PE\0\0", 4) != 0) return false;
+    uint16_t nsec  = rd16(pe + 6);
+    uint16_t optsz = rd16(pe + 20);
+    size_t opt = pe + 24;
+    uint32_t rsrc_rva = rd32(opt + 96 + 2 * 8);
+    uint32_t rsrc_sz  = rd32(opt + 96 + 2 * 8 + 4);
+    if (!rsrc_rva || !rsrc_sz) return false;
+
+    struct Sec { uint32_t va, vsize, rptr, rsz; };
+    std::vector<Sec> secs;
+    for (uint16_t i = 0; i < nsec; i++) {
+        size_t sh = opt + optsz + (size_t)i * 40;
+        if (sh + 40 > data.size()) break;
+        secs.push_back({ rd32(sh + 12), rd32(sh + 8), rd32(sh + 20), rd32(sh + 16) });
+    }
+    auto rva_to_off = [&](uint32_t rva) -> int64_t {
+        for (const auto& s : secs) {
+            uint32_t span = (s.vsize > s.rsz) ? s.vsize : s.rsz;
+            if (rva >= s.va && rva < s.va + span) return (int64_t)s.rptr + (int64_t)(rva - s.va);
+        }
+        return -1;
+    };
+
+    int64_t rsrc_base = rva_to_off(rsrc_rva);
+    if (rsrc_base < 0) return false;
+
+    auto walk = [&](size_t dir_off, auto&& cb) {
+        if (dir_off + 16 > data.size()) return;
+        uint16_t named = rd16(dir_off + 12);
+        uint16_t idcnt = rd16(dir_off + 14);
+        size_t pos = dir_off + 16;
+        for (uint32_t i = 0; i < (uint32_t)named + idcnt; i++, pos += 8) {
+            if (pos + 8 > data.size()) break;
+            cb(rd32(pos), rd32(pos + 4));
+        }
+    };
+
+    const uint8_t* best_dib = nullptr;
+    size_t best_dib_sz = 0;
+    uint16_t best_bpp = 0;
+
+    walk((size_t)rsrc_base, [&](uint32_t tid, uint32_t tsub) {
+        if (tid != 3 || !(tsub & 0x80000000u)) return;
+        walk((size_t)rsrc_base + (tsub & 0x7FFFFFFFu), [&](uint32_t /*iid*/, uint32_t isub) {
+            if (!(isub & 0x80000000u)) return;
+            walk((size_t)rsrc_base + (isub & 0x7FFFFFFFu), [&](uint32_t /*lid*/, uint32_t lsub) {
+                if (lsub & 0x80000000u) return;
+                size_t ent = (size_t)rsrc_base + lsub;
+                uint32_t drva = rd32(ent), dsz = rd32(ent + 4);
+                int64_t doff = rva_to_off(drva);
+                if (doff < 0 || (size_t)doff + dsz > data.size() || dsz < 40) return;
+                const uint8_t* b = data.data() + doff;
+                uint32_t hdr_sz = rd32((size_t)doff + 0);
+                int32_t  w      = (int32_t)rd32((size_t)doff + 4);
+                int32_t  h2     = (int32_t)rd32((size_t)doff + 8);
+                uint16_t bpp    = rd16((size_t)doff + 14);
+                int32_t  h      = (h2 < 0 ? -h2 : h2) / 2;
+                if (hdr_sz >= 40 && w == 32 && h == 32 && (bpp == 24 || bpp == 32) && bpp > best_bpp) {
+                    best_dib = b;
+                    best_dib_sz = dsz;
+                    best_bpp = bpp;
+                }
+            });
+        });
+    });
+
+    if (!best_dib) return false;
+    uint32_t hdr_sz; int32_t w, h2; uint16_t planes, bpp;
+    std::memcpy(&hdr_sz, best_dib + 0, 4);
+    std::memcpy(&w,      best_dib + 4, 4);
+    std::memcpy(&h2,     best_dib + 8, 4);
+    std::memcpy(&planes, best_dib + 12, 2);
+    std::memcpy(&bpp,    best_dib + 14, 2);
+    (void)planes;
+    uint32_t xor_stride = ((32u * bpp + 31u) / 32u) * 4u;
+    uint32_t and_stride = ((32u + 31u) / 32u) * 4u;
+    size_t xor_off = hdr_sz;
+    size_t and_off = xor_off + xor_stride * 32u;
+    if (xor_off + xor_stride * 32u > best_dib_sz) return false;
+    bool has_and = (and_off + and_stride * 32u <= best_dib_sz);
+
+    for (uint32_t y_top = 0; y_top < 32; y_top++) {
+        uint32_t y = (h2 > 0) ? (31u - y_top) : y_top;
+        const uint8_t* xrow = best_dib + xor_off + y * xor_stride;
+        const uint8_t* arow = best_dib + and_off + y * and_stride;
+        for (uint32_t x = 0; x < 32; x++) {
+            uint8_t r, g, b, a;
+            if (bpp == 32) {
+                b = xrow[x * 4 + 0]; g = xrow[x * 4 + 1]; r = xrow[x * 4 + 2]; a = xrow[x * 4 + 3];
+            } else {
+                b = xrow[x * 3 + 0]; g = xrow[x * 3 + 1]; r = xrow[x * 3 + 2];
+                a = (has_and && ((arow[x >> 3] >> (7u - (x & 7u))) & 1u)) ? 0u : 255u;
+            }
+            size_t dst = ((size_t)y_top * 32u + x) * 4u;
+            g_avatar_rgba[dst + 0] = r;
+            g_avatar_rgba[dst + 1] = g;
+            g_avatar_rgba[dst + 2] = b;
+            g_avatar_rgba[dst + 3] = a;
+        }
+    }
+    g_avatar_loaded = true;
+    return true;
+}
+
 static void steam_unimpl_slot(CpuCtx* ctx) {
     std::fprintf(stderr, "[steam STUB SLOT!] ret=0x%08X ecx=0x%08X esp=0x%08X\n", MEM32(ctx->esp), ctx->ecx, ctx->esp);
+    ctx->edx = 0;
     ret_stdcall(ctx, 0, 0);
 }
 
-// Generic __thiscall return-0 / return-1 helpers by arg count (also clears EDX for 64-bit SteamAPICall_t returns!)
+// Generic __thiscall return-0 / return-1 helpers by dword arg count (also clears EDX for 64-bit SteamAPICall_t returns!)
 #define THISCALL_RET(name, nargs, val) \
     static void name(CpuCtx* ctx) { ctx->edx = 0; ret_stdcall(ctx, nargs, val); }
 
@@ -37,12 +212,60 @@ THISCALL_RET(tc_ret1_0, 0, 1)
 THISCALL_RET(tc_ret1_1, 1, 1)
 THISCALL_RET(tc_ret1_2, 2, 1)
 THISCALL_RET(tc_ret1_3, 3, 1)
+THISCALL_RET(tc_ret1_4, 4, 1)
 
 static void steam_apps_get_lang(CpuCtx* ctx) {
     ret_stdcall(ctx, 0, ensure_cstr(g_str_english, "english"));
 }
+static void steam_ret_empty_1(CpuCtx* ctx) {
+    ret_stdcall(ctx, 1, ensure_cstr(g_str_empty, ""));
+}
+static void steam_ret_empty_2(CpuCtx* ctx) {
+    ret_stdcall(ctx, 2, ensure_cstr(g_str_empty, ""));
+}
+static uint32_t get_player_name_va() {
+    if (!g_str_player) {
+        std::string nm = resolve_player_name();
+        ensure_cstr(g_str_player, nm.c_str());
+    }
+    return g_str_player;
+}
 static void steam_friends_get_name(CpuCtx* ctx) {
-    ret_stdcall(ctx, 0, ensure_cstr(g_str_player, "SantaPlayer"));
+    ret_stdcall(ctx, 0, get_player_name_va());
+}
+static void steam_friends_get_friend_name(CpuCtx* ctx) {
+    // GetFriendPersonaName(CSteamID) -> 2 dwords
+    ret_stdcall(ctx, 2, get_player_name_va());
+}
+static void steam_friends_get_avatar(CpuCtx* ctx) {
+    // GetSmall/Medium/LargeFriendAvatar(CSteamID) -> 2 dwords; return handle 1 if 32x32 icon loaded
+    uint32_t handle = load_exe_avatar_32x32() ? 1u : 0u;
+    ret_stdcall(ctx, 2, handle);
+}
+static void steam_utils_get_image_size(CpuCtx* ctx) {
+    // bool GetImageSize(int iImage, uint32* pnWidth, uint32* pnHeight) -> 3 dwords
+    uint32_t img_id = stack_arg(ctx, 0);
+    uint32_t pw     = stack_arg(ctx, 1);
+    uint32_t ph     = stack_arg(ctx, 2);
+    if (img_id == 1u && load_exe_avatar_32x32()) {
+        if (pw) MEM32(pw) = 32u;
+        if (ph) MEM32(ph) = 32u;
+        ret_stdcall(ctx, 3, 1u);
+        return;
+    }
+    ret_stdcall(ctx, 3, 0u);
+}
+static void steam_utils_get_image_rgba(CpuCtx* ctx) {
+    // bool GetImageRGBA(int iImage, uint8* pubDest, int nDestBufferSize) -> 3 dwords
+    uint32_t img_id = stack_arg(ctx, 0);
+    uint32_t dst_va = stack_arg(ctx, 1);
+    uint32_t dst_sz = stack_arg(ctx, 2);
+    if (img_id == 1u && dst_va && dst_sz >= sizeof(g_avatar_rgba) && load_exe_avatar_32x32()) {
+        std::memcpy(MEM_PTR(dst_va), g_avatar_rgba, sizeof(g_avatar_rgba));
+        ret_stdcall(ctx, 3, 1u);
+        return;
+    }
+    ret_stdcall(ctx, 3, 0u);
 }
 static void steam_user_get_steamid(CpuCtx* ctx) {
     // MSVC x86-32 __thiscall struct return: hidden CSteamID* passed at stack_arg(0), callee pops 1 arg!
@@ -68,7 +291,7 @@ static uint32_t get_steam_interface(const std::string& ver) {
 
     if (ver.find("STEAMAPPS_INTERFACE") != std::string::npos) {
         if (!g_iface_apps) {
-            // ISteamApps008 vtable layout (slot 6 = GetCurrentGameLanguage)
+            // ISteamApps008 vtable layout (slot 4 = GetCurrentGameLanguage)
             std::vector<ComMethodDef> m = {
                 {"BIsSubscribed", tc_ret1_0},
                 {"BIsLowViolence", tc_ret0_0},
@@ -103,26 +326,49 @@ static uint32_t get_steam_interface(const std::string& ver) {
 
     if (ver.find("STEAMUSERSTATS") != std::string::npos) {
         if (!g_iface_stats) {
-            // ISteamUserStats011 vtable (return false for async RequestCurrentStats/StoreStats in offline mode so shutdown never waits 5s for Steam callbacks)
+            // ISteamUserStats012 exact vtable layout & dword arg counts
             std::vector<ComMethodDef> m = {
-                {"RequestCurrentStats", tc_ret0_0},     // 0
-                {"GetStatInt", tc_ret0_2},              // 1
-                {"GetStatFloat", tc_ret0_2},            // 2
-                {"SetStatInt", tc_ret1_2},              // 3
-                {"SetStatFloat", tc_ret1_2},            // 4
-                {"UpdateAvgRateStat", tc_ret1_3},       // 5
-                {"GetAchievement", tc_ret0_2},          // 6
-                {"SetAchievement", tc_ret1_1},          // 7
-                {"ClearAchievement", tc_ret1_1},        // 8
-                {"GetAchievementAndUnlockTime", tc_ret0_3}, // 9
-                {"StoreStats", tc_ret0_0},              // 10
-                {"GetAchievementIcon", tc_ret0_1},      // 11
-                {"GetAchievementDisplayAttribute", tc_ret0_2}, // 12
-                {"IndicateAchievementProgress", tc_ret1_3},    // 13
-                {"GetNumAchievements", tc_ret0_0},      // 14
-                {"GetAchievementName", tc_ret0_1},      // 15
+                {"RequestCurrentStats", tc_ret0_0},                  //  0 (+0x00)
+                {"GetStatInt", tc_ret0_2},                           //  1 (+0x04)
+                {"GetStatFloat", tc_ret0_2},                         //  2 (+0x08)
+                {"SetStatInt", tc_ret1_2},                           //  3 (+0x0c)
+                {"SetStatFloat", tc_ret1_2},                         //  4 (+0x10)
+                {"UpdateAvgRateStat", tc_ret1_4},                    //  5 (+0x14) (char*, float, double)
+                {"GetAchievement", tc_ret0_2},                       //  6 (+0x18)
+                {"SetAchievement", tc_ret1_1},                       //  7 (+0x1c)
+                {"ClearAchievement", tc_ret1_1},                     //  8 (+0x20)
+                {"GetAchievementAndUnlockTime", tc_ret0_3},          //  9 (+0x24)
+                {"StoreStats", tc_ret0_0},                           // 10 (+0x28)
+                {"GetAchievementIcon", tc_ret0_1},                   // 11 (+0x2c)
+                {"GetAchievementDisplayAttribute", steam_ret_empty_2}, // 12 (+0x30)
+                {"IndicateAchievementProgress", tc_ret1_3},          // 13 (+0x34)
+                {"GetNumAchievements", tc_ret0_0},                   // 14 (+0x38)
+                {"GetAchievementName", steam_ret_empty_1},           // 15 (+0x3c)
+                {"RequestUserStats", tc_ret0_2},                     // 16 (+0x40) (CSteamID)
+                {"GetUserStatInt", tc_ret0_4},                       // 17 (+0x44) (CSteamID, char*, int*)
+                {"GetUserStatFloat", tc_ret0_4},                     // 18 (+0x48) (CSteamID, char*, float*)
+                {"GetUserAchievement", tc_ret0_4},                   // 19 (+0x4c) (CSteamID, char*, bool*)
+                {"GetUserAchievementAndUnlockTime", tc_ret0_5},      // 20 (+0x50) (CSteamID, char*, bool*, uint32*)
+                {"ResetAllStats", tc_ret0_1},                        // 21 (+0x54) (bool)
+                {"FindOrCreateLeaderboard", tc_ret0_3},              // 22 (+0x58) (char*, int, int)
+                {"FindLeaderboard", tc_ret0_1},                      // 23 (+0x5c) (char*) -> SteamAPICall_t
+                {"GetLeaderboardName", steam_ret_empty_2},           // 24 (+0x60) (uint64)
+                {"GetLeaderboardEntryCount", tc_ret0_2},             // 25 (+0x64) (uint64)
+                {"GetLeaderboardSortMethod", tc_ret0_2},             // 26 (+0x68) (uint64)
+                {"GetLeaderboardDisplayType", tc_ret0_2},            // 27 (+0x6c) (uint64)
+                {"DownloadLeaderboardEntries", tc_ret0_5},           // 28 (+0x70) (uint64, int, int, int)
+                {"DownloadLeaderboardEntriesForUsers", tc_ret0_4},   // 29 (+0x74) (uint64, CSteamID*, int)
+                {"GetDownloadedLeaderboardEntry", tc_ret0_6},        // 30 (+0x78) (uint64, int, Entry*, int*, int)
+                {"UploadLeaderboardScore", tc_ret0_6},               // 31 (+0x7c) (uint64, int, int, int*, int)
+                {"AttachLeaderboardUGC", tc_ret0_4},                 // 32 (+0x80) (uint64, uint64)
+                {"GetNumberOfCurrentPlayers", tc_ret0_0},            // 33 (+0x84)
+                {"RequestGlobalAchievementPercentages", tc_ret0_0},  // 34 (+0x88)
+                {"GetMostAchievedAchievementInfo", tc_ret0_4},       // 35 (+0x8c)
+                {"GetNextMostAchievedAchievementInfo", tc_ret0_5},   // 36 (+0x90)
+                {"GetAchievementAchievedPercent", tc_ret0_2},        // 37 (+0x94)
+                {"RequestGlobalStats", tc_ret0_1},                   // 38 (+0x98)
             };
-            while (m.size() < 48) m.push_back({"Stub", tc_ret0_0});
+            while (m.size() < 48) m.push_back({"Stub", steam_unimpl_slot});
             g_iface_stats = alloc_com_object(build_com_vtable("ISteamUserStats", m), nullptr);
         }
         return g_iface_stats;
@@ -132,10 +378,16 @@ static uint32_t get_steam_interface(const std::string& ver) {
         if (!g_iface_friends) {
             std::vector<ComMethodDef> m;
             for (int i = 0; i < 64; i++) m.push_back({"Stub", steam_unimpl_slot});
-            m[0]  = {"GetPersonaName", steam_friends_get_name};
-            m[34] = {"GetSmallFriendAvatar", tc_ret0_2};
-            m[35] = {"GetMediumFriendAvatar", tc_ret0_2};
-            m[36] = {"GetLargeFriendAvatar", tc_ret0_2};
+            m[0]  = {"GetPersonaName", steam_friends_get_name};              // +0x00
+            m[1]  = {"SetPersonaName", tc_ret0_1};                           // +0x04
+            m[2]  = {"GetPersonaState", tc_ret1_0};                          // +0x08 (k_EPersonaStateOnline)
+            m[3]  = {"GetFriendCount", tc_ret0_1};                           // +0x0c
+            m[5]  = {"GetFriendRelationship", tc_ret0_2};                    // +0x14
+            m[6]  = {"GetFriendPersonaState", tc_ret0_2};                    // +0x18
+            m[7]  = {"GetFriendPersonaName", steam_friends_get_friend_name}; // +0x1c
+            m[34] = {"GetSmallFriendAvatar", steam_friends_get_avatar};      // +0x88
+            m[35] = {"GetMediumFriendAvatar", steam_friends_get_avatar};     // +0x8c
+            m[36] = {"GetLargeFriendAvatar", steam_friends_get_avatar};      // +0x90
             g_iface_friends = alloc_com_object(build_com_vtable("ISteamFriends", m), nullptr);
         }
         return g_iface_friends;
@@ -149,11 +401,11 @@ static uint32_t get_steam_interface(const std::string& ver) {
                 {"GetConnectedUniverse", tc_ret1_0},
                 {"GetServerRealTime", tc_ret0_0},
                 {"GetIPCountry", steam_apps_get_lang},
-                {"GetImageSize", tc_ret0_3},
-                {"GetImageRGBA", tc_ret0_3},
+                {"GetImageSize", steam_utils_get_image_size},        // slot 5 (+0x14)
+                {"GetImageRGBA", steam_utils_get_image_rgba},        // slot 6 (+0x18)
                 {"GetCSERIPPort", tc_ret0_2},
                 {"GetCurrentBatteryPower", tc_ret0_0},
-                {"GetAppID", tc_ret1_0}, // slot 9 (+0x24)
+                {"GetAppID", tc_ret1_0},                             // slot 9 (+0x24)
             };
             while (m.size() < 48) m.push_back({"Stub", steam_unimpl_slot});
             g_iface_utils = alloc_com_object(build_com_vtable("ISteamUtils", m), nullptr);
@@ -224,7 +476,8 @@ static uint32_t get_steam_interface(const std::string& ver) {
 
 // All SteamAPI_* exports are __cdecl!
 static void steam_Init(CpuCtx* ctx) {
-    std::printf("[steam] SteamAPI_Init() -> true (offline native mode)\n");
+    std::printf("[steam] SteamAPI_Init() -> true (offline native mode, player='%s')\n",
+                resolve_player_name().c_str());
     ret_cdecl(ctx, 1);
 }
 static void steam_Shutdown(CpuCtx* ctx)       { ret_cdecl(ctx, 0); }

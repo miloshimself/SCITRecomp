@@ -2,6 +2,8 @@
 
 Static recompilation of *Santa Claus in Trouble HD* (2020) running natively on Apple Silicon macOS with **Apple Metal**, **CoreAudio**, and **SDL2** — no Wine, CrossOver, Rosetta 2, or JIT.
 
+![Santa Claus in Trouble HD running natively on Apple Silicon with Metal](docs/gameplay.png)
+
 > **Bring Your Own Copy (BYOC):** This repository contains **zero** copyrighted game assets, binaries, or lifted C output. You must supply your own legal copy of the 2020 Windows release of *Santa Claus in Trouble HD*.
 
 ---

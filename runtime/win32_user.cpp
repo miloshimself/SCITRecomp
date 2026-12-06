@@ -70,7 +70,15 @@ static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
     gy = (int)((int64_t)sy * g_win_height / wh);
 }
 
-void win32_pump_sdl_events() {
+#include <time.h>
+
+static void win32_pump_sdl_events_impl(bool force) {
+    static uint64_t last_pump_ns = 0;
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force && (now_ns - last_pump_ns) < 2000000ull) {
+        return;
+    }
+    last_pump_ns = now_ns;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         input_sdl_handle_event(ev);
@@ -126,6 +134,14 @@ void win32_pump_sdl_events() {
             default: break;
         }
     }
+}
+
+void win32_pump_sdl_events() {
+    win32_pump_sdl_events_impl(false);
+}
+
+void win32_pump_sdl_events_force() {
+    win32_pump_sdl_events_impl(true);
 }
 
 void win32_ensure_window(int w, int h, const char* title) {
@@ -273,7 +289,7 @@ static void u32_PeekMessageA(CpuCtx* ctx) {
 static void u32_GetMessageA(CpuCtx* ctx) {
     uint32_t msg_va = stack_arg(ctx, 0);
     while (g_msg_queue.empty() && !g_quit_requested) {
-        win32_pump_sdl_events();
+        win32_pump_sdl_events_force();
         SDL_Delay(2);
     }
     if (g_msg_queue.empty()) { ret_stdcall(ctx, 4, 0); return; }

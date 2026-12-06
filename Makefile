@@ -41,7 +41,10 @@ build/rt_obj/%.o: runtime/%.mm $(RT_HDRS)
 	@mkdir -p build/rt_obj
 	$(CXX) -O2 -std=c++17 -fobjc-arc -Wall -Wextra -Wno-unused-parameter $(SDL2_CFLAGS) -c $< -o $@
 
-GEN_OPT ?= -O1
+GEN_OPT ?= -O2 -fno-strict-aliasing
+
+# shard_031.c contains a 4.9MB generated parser from shaderMagic.dll that hits an LLVM -O2 compile-time blowup
+build/gen_obj/shard_031.o: GEN_OPT = -O1 -fno-strict-aliasing
 
 build/gen_obj/%.o: generated/%.c
 	@mkdir -p build/gen_obj

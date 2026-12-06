@@ -276,6 +276,37 @@ static void emit_target_call(std::ostringstream& os, uint32_t target_va, bool is
 std::string lift_function_to_c(const LoadedModule& mod, const FunctionCFG& fcfg, LiftContext& lctx) {
     std::ostringstream os;
     os << "void " << fn_name(fcfg.entry_va) << "(CpuCtx* ctx) {\n";
+    // Native ARM64 fast paths for hot MSVC CRT routines in SantaClausInTrouble.exe
+    if (fcfg.entry_va == 0x005C71C0u || fcfg.entry_va == 0x005C6320u) {
+        // cdecl memmove / memcpy(dst, src, n)
+        os << "    uint32_t dst = MEM32(ctx->esp + 4u);\n";
+        os << "    uint32_t src = MEM32(ctx->esp + 8u);\n";
+        os << "    uint32_t n   = MEM32(ctx->esp + 12u);\n";
+        os << "    if (n) memmove(MEM_PTR(dst), MEM_PTR(src), n);\n";
+        os << "    ctx->eax = dst;\n";
+        os << "    ctx->esp += 4u; return;\n";
+        os << "}\n";
+        return os.str();
+    }
+    if (fcfg.entry_va == 0x005C7746u) {
+        // cdecl tolower(int c) - bypasses MSVC per-char _LocaleUpdate/TlsGetValue overhead
+        os << "    uint32_t c = MEM32(ctx->esp + 4u);\n";
+        os << "    ctx->eax = (c >= 0x41u && c <= 0x5Au) ? (c + 0x20u) : c;\n";
+        os << "    ctx->esp += 4u; return;\n";
+        os << "}\n";
+        return os.str();
+    }
+    if (fcfg.entry_va == 0x005C8170u) {
+        // cdecl memchr(ptr, ch, count)
+        os << "    uint32_t ptr = MEM32(ctx->esp + 4u);\n";
+        os << "    int ch       = (int)(MEM32(ctx->esp + 8u) & 0xFFu);\n";
+        os << "    uint32_t n   = MEM32(ctx->esp + 12u);\n";
+        os << "    void* r = n ? memchr(MEM_PTR(ptr), ch, n) : NULL;\n";
+        os << "    ctx->eax = r ? (uint32_t)((const uint8_t*)r - g_mem_base) : 0u;\n";
+        os << "    ctx->esp += 4u; return;\n";
+        os << "}\n";
+        return os.str();
+    }
     os << "    const uint32_t _entry_ret = MEM32(ctx->esp);\n";
     os << "    (void)_entry_ret;\n";
     bool need_entry_goto = (!fcfg.insns.empty() && fcfg.insns[0].va != fcfg.entry_va);

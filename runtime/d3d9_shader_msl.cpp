@@ -220,6 +220,8 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
 
     int max_temp = 0;
     int max_color_out = 0;
+    uint32_t max_const_f = 0;
+    bool uses_rel_const = false;
     bool uses_a0 = false;
     bool uses_vpos = false;
     bool uses_vface = false;
@@ -274,6 +276,17 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
             uint32_t rt = get_reg_type(si.params[i].tok);
             uint32_t rn = get_reg_num(si.params[i].tok);
             if (rt == R_TEMP) max_temp = std::max(max_temp, (int)rn + 1);
+            if (rt == R_CONST || rt == R_CONST2 || rt == R_CONST3 || rt == R_CONST4) {
+                uint32_t cidx = rn;
+                if (rt == R_CONST2) cidx += 2048;
+                else if (rt == R_CONST3) cidx += 4096;
+                else if (rt == R_CONST4) cidx += 6144;
+                if (si.params[i].has_rel) {
+                    uses_rel_const = true;
+                } else if (!def_f_regs.count(cidx)) {
+                    max_const_f = std::max(max_const_f, std::min<uint32_t>(cidx, 255u) + 1u);
+                }
+            }
             if (rt == R_COLOROUT) {
                 max_color_out = std::max(max_color_out, (int)rn + 1);
                 if (rn > 0) out.uses_mrt = true;
@@ -294,6 +307,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
     if (max_temp < 16) max_temp = 16;
     if (max_color_out < 1) max_color_out = 1;
     out.num_color_outputs = max_color_out;
+    out.max_const_f = uses_rel_const ? 256u : std::clamp<uint32_t>(max_const_f, 4u, 256u);
 
     // Compute a deterministic 64-bit hash of the D3D9 bytecode so each shader gets a unique
     // Metal entry point name (preventing MTLBinaryArchive function-name collisions).
@@ -320,7 +334,9 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
 
     if (!out.is_pixel) {
         out.entry_name = unique_entry;
-        os << "struct VSIn {\n";
+        std::string in_struct = "VSIn_" + out.entry_name;
+        os << "// --- SCIT_SHADER_BODY ---\n";
+        os << "struct " << in_struct << " {\n";
         std::set<int> used_attrs;
         for (const auto& kv : vs_inputs) {
             int attr = kv.second.attr;
@@ -331,7 +347,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
         }
         os << "};\n\n";
 
-        os << "vertex VSOut " << out.entry_name << "(VSIn vin [[stage_in]],\n";
+        os << "vertex VSOut " << out.entry_name << "(" << in_struct << " vin [[stage_in]],\n";
         os << "    constant float4* c [[buffer(0)]],\n";
         os << "    constant int4* ci [[buffer(1)]],\n";
         os << "    constant uint* cb [[buffer(2)]]";
@@ -353,14 +369,16 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
         }
     } else {
         out.entry_name = unique_entry;
-        os << "struct PSOut {\n";
+        std::string out_struct = "PSOut_" + out.entry_name;
+        os << "// --- SCIT_SHADER_BODY ---\n";
+        os << "struct " << out_struct << " {\n";
         for (int i = 0; i < max_color_out; i++) {
             os << "    float4 c" << i << " [[color(" << i << ")]];\n";
         }
         if (out.writes_depth) os << "    float depth [[depth(any)]];\n";
         os << "};\n\n";
 
-        os << "fragment PSOut " << out.entry_name << "(VSOut pin [[stage_in]],\n";
+        os << "fragment " << out_struct << " " << out.entry_name << "(VSOut pin [[stage_in]],\n";
         os << "    bool is_front [[front_facing]],\n";
         os << "    constant float4* c [[buffer(0)]],\n";
         os << "    constant int4* ci [[buffer(1)]],\n";
@@ -376,7 +394,7 @@ bool translate_d3d9_shader_to_msl(const uint32_t* tokens, CompiledMslShader& out
         }
         os << ") {\n";
         os << "    (void)is_front; (void)c; (void)ci; (void)cb;\n";
-        os << "    PSOut pout = {};\n";
+        os << "    " << out_struct << " pout = {};\n";
         os << "    float4 oC[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };\n";
         os << "    float oDepth = pin.position.z;\n";
         (void)uses_vpos; (void)uses_vface;

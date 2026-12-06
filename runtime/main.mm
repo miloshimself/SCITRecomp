@@ -11,6 +11,8 @@
 #include <execinfo.h>
 #include <mach-o/dyld.h>
 
+extern void d3d9_prewarm_shaders_early();
+
 static void crash_handler(int sig, siginfo_t* info, void* uctx) {
     (void)uctx;
     uintptr_t faddr = (uintptr_t)info->si_addr;
@@ -33,6 +35,7 @@ int main(int argc, char** argv) {
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS,  &sa, nullptr);
     @autoreleasepool {
+        d3d9_prewarm_shaders_early();
         namespace fs = std::filesystem;
         std::string game_dir;
         if (argc >= 2 && std::strncmp(argv[1], "-psn_", 5) != 0) {

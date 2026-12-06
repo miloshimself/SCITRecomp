@@ -17,19 +17,28 @@ uint8_t* g_mem_base = nullptr;
 std::string g_game_dir;
 std::string g_save_dir;
 
-// Thread-safe bump + free-list allocator for guest heap (0x20000000 .. 0x5FFFFFFF)
+// Thread-safe O(1) inline-header bump + size-class free-list allocator for guest heap (0x20000000 .. 0x5FFFFFFF)
 static std::mutex g_heap_mtx;
 static constexpr uint32_t kHeapBase  = 0x20000000u;
 static constexpr uint32_t kHeapLimit = 0x60000000u;
+static constexpr uint32_t kHeapMagic = 0x48454150u; // "HEAP"
 static uint32_t g_heap_committed_end = kHeapBase;
 static uint32_t g_heap_cursor        = kHeapBase;
 
-struct AllocBlock {
+struct alignas(16) HeapBlockHeader {
+    uint32_t magic;
     uint32_t size;
     uint32_t cap;
-    bool free;
+    uint32_t flags; // bit 0 = free
 };
-static std::unordered_map<uint32_t, AllocBlock> g_allocs;
+static_assert(sizeof(HeapBlockHeader) == 16, "HeapBlockHeader must be 16 bytes");
+
+static inline HeapBlockHeader* heap_hdr_for(uint32_t ptr) {
+    if (ptr < kHeapBase + 16u || ptr >= g_heap_committed_end || (ptr & 15u) != 0) return nullptr;
+    auto* hdr = reinterpret_cast<HeapBlockHeader*>(g_mem_base + ptr - 16u);
+    return (hdr->magic == kHeapMagic) ? hdr : nullptr;
+}
+
 // O(1) power-of-2 size-class free buckets for blocks up to 64 KB + small large-block list
 static constexpr int kMaxBucket = 16; // up to 2^16 = 65536 bytes
 static std::vector<uint32_t> g_free_buckets[kMaxBucket + 1];
@@ -82,84 +91,99 @@ bool guest_mem_init() {
     return true;
 }
 
-uint32_t guest_alloc(uint32_t size, uint32_t align) {
+uint32_t guest_alloc(uint32_t size, uint32_t align, bool zero_init) {
     if (size == 0) size = 16;
     if (align < 16) align = 16;
     uint32_t aligned_sz = (size + 15u) & ~15u;
     int b = bucket_for_cap(aligned_sz);
     uint32_t cap = (b >= 0) ? (1u << b) : aligned_sz;
 
-    std::lock_guard<std::mutex> lk(g_heap_mtx);
+    uint32_t reused_va = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_heap_mtx);
 
-    if (b >= 0) {
-        auto& vec = g_free_buckets[b];
-        // Check from back (O(1) for standard 16-byte align, bounded scan for over-aligned)
-        size_t limit = std::min<size_t>(vec.size(), 16);
-        for (size_t k = 0; k < limit; k++) {
-            size_t idx = vec.size() - 1 - k;
-            uint32_t va = vec[idx];
-            if ((va & (align - 1u)) == 0) {
-                vec[idx] = vec.back();
-                vec.pop_back();
-                auto& blk = g_allocs[va];
-                blk.size = size;
-                blk.free = false;
-                std::memset(g_mem_base + va, 0, aligned_sz);
-                return va;
+        if (b >= 0) {
+            auto& vec = g_free_buckets[b];
+            size_t limit = std::min<size_t>(vec.size(), 16);
+            for (size_t k = 0; k < limit; k++) {
+                size_t idx = vec.size() - 1 - k;
+                uint32_t va = vec[idx];
+                if ((va & (align - 1u)) == 0) {
+                    vec[idx] = vec.back();
+                    vec.pop_back();
+                    auto* hdr = reinterpret_cast<HeapBlockHeader*>(g_mem_base + va - 16u);
+                    hdr->size = size;
+                    hdr->flags = 0;
+                    reused_va = va;
+                    break;
+                }
+            }
+        } else {
+            size_t limit = std::min<size_t>(g_large_free.size(), 64);
+            for (size_t k = 0; k < limit; k++) {
+                size_t idx = g_large_free.size() - 1 - k;
+                uint32_t lcap = g_large_free[idx].first;
+                uint32_t va   = g_large_free[idx].second;
+                if (lcap >= aligned_sz && lcap <= aligned_sz * 2 + 4096 && (va & (align - 1u)) == 0) {
+                    g_large_free[idx] = g_large_free.back();
+                    g_large_free.pop_back();
+                    auto* hdr = reinterpret_cast<HeapBlockHeader*>(g_mem_base + va - 16u);
+                    hdr->size = size;
+                    hdr->flags = 0;
+                    reused_va = va;
+                    break;
+                }
             }
         }
-    } else {
-        size_t limit = std::min<size_t>(g_large_free.size(), 64);
-        for (size_t k = 0; k < limit; k++) {
-            size_t idx = g_large_free.size() - 1 - k;
-            uint32_t lcap = g_large_free[idx].first;
-            uint32_t va   = g_large_free[idx].second;
-            if (lcap >= aligned_sz && lcap <= aligned_sz * 2 + 4096 && (va & (align - 1u)) == 0) {
-                g_large_free[idx] = g_large_free.back();
-                g_large_free.pop_back();
-                auto& blk = g_allocs[va];
-                blk.size = size;
-                blk.free = false;
-                std::memset(g_mem_base + va, 0, aligned_sz);
-                return va;
+
+        if (!reused_va) {
+            uint32_t va = (g_heap_cursor + 16u + align - 1u) & ~(align - 1u);
+            uint32_t end = va + cap;
+            if (end > kHeapLimit || end < va) {
+                std::fprintf(stderr, "[guest_mem] OUT OF GUEST HEAP (req=%u)\n", size);
+                return 0;
             }
+            if (end > g_heap_committed_end) {
+                uint32_t grow = std::max<uint32_t>(end - g_heap_committed_end, 32u << 20);
+                if (g_heap_committed_end + grow > kHeapLimit) grow = kHeapLimit - g_heap_committed_end;
+                if (!commit_region(g_heap_committed_end, grow)) return 0;
+                g_heap_committed_end += grow;
+            }
+            g_heap_cursor = end;
+            auto* hdr = reinterpret_cast<HeapBlockHeader*>(g_mem_base + va - 16u);
+            hdr->magic = kHeapMagic;
+            hdr->size  = size;
+            hdr->cap   = cap;
+            hdr->flags = 0;
+            // Virgin MAP_ANON pages are already OS zero-filled; no memset needed.
+            return va;
         }
     }
 
-    uint32_t va = (g_heap_cursor + align - 1u) & ~(align - 1u);
-    uint32_t end = va + cap;
-    if (end > kHeapLimit) {
-        std::fprintf(stderr, "[guest_mem] OUT OF GUEST HEAP (req=%u)\n", size);
-        return 0;
+    if (zero_init) {
+        std::memset(g_mem_base + reused_va, 0, size);
     }
-    if (end > g_heap_committed_end) {
-        uint32_t grow = std::max<uint32_t>(end - g_heap_committed_end, 32u << 20);
-        if (g_heap_committed_end + grow > kHeapLimit) grow = kHeapLimit - g_heap_committed_end;
-        if (!commit_region(g_heap_committed_end, grow)) return 0;
-        g_heap_committed_end += grow;
-    }
-    g_heap_cursor = end;
-    g_allocs[va] = {size, cap, false};
-    std::memset(g_mem_base + va, 0, aligned_sz);
-    return va;
+    return reused_va;
 }
 
-uint32_t guest_realloc(uint32_t ptr, uint32_t new_size) {
-    if (ptr == 0) return guest_alloc(new_size);
+uint32_t guest_realloc(uint32_t ptr, uint32_t new_size, bool zero_init) {
+    if (ptr == 0) return guest_alloc(new_size, 16, zero_init);
     if (new_size == 0) { guest_free(ptr); return 0; }
     uint32_t old_sz = 0;
     {
         std::lock_guard<std::mutex> lk(g_heap_mtx);
-        auto it = g_allocs.find(ptr);
-        if (it != g_allocs.end()) {
-            if (new_size <= it->second.cap) {
-                it->second.size = new_size;
+        if (HeapBlockHeader* hdr = heap_hdr_for(ptr)) {
+            old_sz = hdr->size;
+            if (new_size <= hdr->cap) {
+                hdr->size = new_size;
+                if (zero_init && new_size > old_sz) {
+                    std::memset(g_mem_base + ptr + old_sz, 0, new_size - old_sz);
+                }
                 return ptr;
             }
-            old_sz = it->second.size;
         }
     }
-    uint32_t nptr = guest_alloc(new_size);
+    uint32_t nptr = guest_alloc(new_size, 16, zero_init);
     if (!nptr) return 0;
     if (old_sz > 0) {
         std::memcpy(g_mem_base + nptr, g_mem_base + ptr, std::min(old_sz, new_size));
@@ -171,10 +195,10 @@ uint32_t guest_realloc(uint32_t ptr, uint32_t new_size) {
 void guest_free(uint32_t ptr) {
     if (ptr == 0) return;
     std::lock_guard<std::mutex> lk(g_heap_mtx);
-    auto it = g_allocs.find(ptr);
-    if (it == g_allocs.end() || it->second.free) return;
-    it->second.free = true;
-    uint32_t cap = it->second.cap;
+    HeapBlockHeader* hdr = heap_hdr_for(ptr);
+    if (!hdr || (hdr->flags & 1u)) return;
+    hdr->flags = 1u;
+    uint32_t cap = hdr->cap;
     int b = bucket_for_cap(cap);
     if (b >= 0 && cap == (1u << b)) {
         g_free_buckets[b].push_back(ptr);
@@ -185,8 +209,8 @@ void guest_free(uint32_t ptr) {
 
 uint32_t guest_alloc_size(uint32_t ptr) {
     std::lock_guard<std::mutex> lk(g_heap_mtx);
-    auto it = g_allocs.find(ptr);
-    return (it != g_allocs.end()) ? it->second.size : 0;
+    HeapBlockHeader* hdr = heap_hdr_for(ptr);
+    return hdr ? hdr->size : 0u;
 }
 
 bool guest_alloc_thread_stack(uint32_t& out_stack_top, uint32_t& out_teb_va, uint32_t tid) {
@@ -383,7 +407,8 @@ static bool lookup_dir_cached(const std::string& dir, const std::string& comp_lo
 }
 
 // Case-insensitive path resolution inside a directory
-static std::string resolve_case_insensitive(const std::string& base, const std::string& rel) {
+static std::string resolve_case_insensitive_ex(const std::string& base, const std::string& rel, bool* out_missing_in_cache) {
+    if (out_missing_in_cache) *out_missing_in_cache = false;
     bool use_cache = (!g_game_dir.empty() && base == g_game_dir);
     std::string cur = base;
     size_t pos = 0;
@@ -407,6 +432,7 @@ static std::string resolve_case_insensitive(const std::string& base, const std::
                 cur = cur + "/" + matched;
             } else {
                 // Missing component in read-only game dir; return direct path immediately
+                if (out_missing_in_cache) *out_missing_in_cache = true;
                 cur = cur + "/" + comp;
                 if (pos < rel.size()) cur += "/" + rel.substr(pos);
                 return cur;
@@ -442,6 +468,10 @@ static std::string resolve_case_insensitive(const std::string& base, const std::
         }
     }
     return cur;
+}
+
+static std::string resolve_case_insensitive(const std::string& base, const std::string& rel) {
+    return resolve_case_insensitive_ex(base, rel, nullptr);
 }
 
 std::string win_path_to_host(const std::string& win_path) {
@@ -507,4 +537,71 @@ std::string win_path_to_host(const std::string& win_path) {
         return resolve_case_insensitive(g_game_dir, p.substr(1));
     }
     return resolve_case_insensitive(g_game_dir, p);
+}
+
+struct CachedStatEntry {
+    bool is_dir = false;
+    uint64_t size = 0;
+};
+static std::mutex g_stat_cache_mtx;
+static std::unordered_map<std::string, CachedStatEntry> g_stat_cache;
+
+bool win_path_stat_cached(const std::string& win_path, bool& out_is_dir, uint64_t& out_size) {
+    // Fast negative check for read-only g_game_dir loose-file probes (avoids thousands of stat() syscalls)
+    std::string p = win_path;
+    for (char& c : p) if (c == '\\') c = '/';
+    std::string tail = p;
+    if (tail.size() >= 2 && std::isalpha((unsigned char)tail[0]) && tail[1] == ':') tail = tail.substr(2);
+    size_t slash = tail.rfind('/');
+    std::string base = (slash == std::string::npos) ? tail : tail.substr(slash + 1);
+    std::string low = base;
+    for (char& c : low) c = (char)std::tolower((unsigned char)c);
+    bool is_writable = (low == "log.txt" || low == "useroptions.bin" ||
+                        (low.size() >= 12 && low.rfind("savegame", 0) == 0 &&
+                         low.compare(low.size() - 4, 4, ".bin") == 0));
+
+    if (!is_writable && !g_game_dir.empty()) {
+        std::string rel;
+        bool in_game = false;
+        if (p.size() >= 2 && std::isalpha((unsigned char)p[0]) && p[1] == ':') {
+            std::string rest = p.substr(2);
+            while (!rest.empty() && rest[0] == '/') rest.erase(rest.begin());
+            if (rest != "save" && rest.rfind("save/", 0) != 0) {
+                if (rest == "game") { rel = ""; in_game = true; }
+                else if (rest.rfind("game/", 0) == 0) { rel = rest.substr(5); in_game = true; }
+                else { rel = rest; in_game = true; }
+            }
+        } else if (p.empty() || p[0] != '/') {
+            rel = p;
+            in_game = true;
+        }
+        if (in_game) {
+            bool missing = false;
+            std::string hp = resolve_case_insensitive_ex(g_game_dir, rel, &missing);
+            if (missing) return false;
+            {
+                std::lock_guard<std::mutex> lk(g_stat_cache_mtx);
+                auto it = g_stat_cache.find(hp);
+                if (it != g_stat_cache.end()) {
+                    out_is_dir = it->second.is_dir;
+                    out_size = it->second.size;
+                    return true;
+                }
+            }
+            struct stat st;
+            if (stat(hp.c_str(), &st) != 0) return false;
+            out_is_dir = S_ISDIR(st.st_mode);
+            out_size = (uint64_t)st.st_size;
+            std::lock_guard<std::mutex> lk(g_stat_cache_mtx);
+            g_stat_cache[hp] = {out_is_dir, out_size};
+            return true;
+        }
+    }
+
+    std::string hp = win_path_to_host(win_path);
+    struct stat st;
+    if (stat(hp.c_str(), &st) != 0) return false;
+    out_is_dir = S_ISDIR(st.st_mode);
+    out_size = (uint64_t)st.st_size;
+    return true;
 }

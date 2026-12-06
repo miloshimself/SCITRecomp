@@ -33,7 +33,7 @@ static uint32_t make_d3dx_buffer(const void* data, uint32_t size) {
     }
     D3DXBuf* b = new D3DXBuf();
     b->size = size;
-    b->data_va = guest_alloc(std::max(16u, size), 16);
+    b->data_va = guest_alloc(std::max(16u, size), 16, !(data && size));
     if (data && size) std::memcpy(MEM_PTR(b->data_va), data, size);
     return alloc_com_object(g_vt_d3dxbuf, b);
 }
@@ -103,6 +103,28 @@ static DdsInfo parse_dds_header(const uint8_t* data, size_t len) {
     return info;
 }
 
+// Fast header-only dimension probe via ImageIO (zero pixel decoding or bitmap allocation)
+static bool probe_imageio_dimensions(const uint8_t* data, size_t len, uint32_t& out_w, uint32_t& out_h) {
+    CFDataRef cfdata = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)len, kCFAllocatorNull);
+    if (!cfdata) return false;
+    CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, nullptr);
+    CFRelease(cfdata);
+    if (!src) return false;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    CFRelease(src);
+    if (!props) return false;
+    CFNumberRef nw = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+    CFNumberRef nh = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+    int w = 0, h = 0;
+    bool ok = (nw && nh &&
+               CFNumberGetValue(nw, kCFNumberIntType, &w) &&
+               CFNumberGetValue(nh, kCFNumberIntType, &h) &&
+               w > 0 && h > 0);
+    CFRelease(props);
+    if (ok) { out_w = (uint32_t)w; out_h = (uint32_t)h; }
+    return ok;
+}
+
 // Decode PNG/JPEG/BMP/TGA via macOS ImageIO into BGRA8
 static bool decode_imageio_bgra(const uint8_t* data, size_t len, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
     CFDataRef cfdata = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)len, kCFAllocatorNull);
@@ -152,8 +174,8 @@ static void d3dx_GetImageInfoFromFileInMemory(CpuCtx* ctx) {
         return;
     }
 
-    uint32_t w = 0, h = 0; std::vector<uint8_t> tmp;
-    if (decode_imageio_bgra(p, data_sz, w, h, tmp)) {
+    uint32_t w = 0, h = 0;
+    if (probe_imageio_dimensions(p, data_sz, w, h)) {
         MEM32(info_va + 0)  = w;
         MEM32(info_va + 4)  = h;
         MEM32(info_va + 8)  = 1;

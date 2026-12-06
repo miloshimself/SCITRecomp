@@ -14,6 +14,10 @@
 #include <filesystem>
 #include <cstdlib>
 #include <chrono>
+#include <mutex>
+#include <condition_variable>
+#include <fstream>
+#include <sstream>
 
 extern SDL_Window*   g_sdl_window;
 extern SDL_MetalView g_sdl_metal_view;
@@ -21,6 +25,23 @@ extern int           g_win_width;
 extern int           g_win_height;
 extern void win32_ensure_window(int w, int h, const char* title);
 extern void win32_pump_sdl_events();
+extern void win32_pump_sdl_events_force();
+
+// Optional env-gated per-frame spike breakdown counters (zero overhead when SCIT_PROFILE_FRAMES is unset)
+bool g_scit_prof_frames = false;
+std::atomic<uint64_t> g_scit_prof_sleep_ns{0};
+std::atomic<uint64_t> g_scit_prof_wait_ns{0};
+std::atomic<uint64_t> g_scit_prof_fmod_ns{0};
+static std::atomic<uint64_t> g_scit_prof_shader_ns{0};
+static std::atomic<uint64_t> g_scit_prof_pso_ns{0};
+
+// Early startup parallel per-shader pre-warm state (started at line 1 of main() before PE/SDL/Audio init!)
+static id<MTLDevice> g_shared_mtl_dev = nil;
+static std::mutex g_prewarm_mtx;
+static std::unordered_map<std::string, id<MTLFunction>> g_prewarm_fns;
+static std::unordered_map<std::string, std::string> g_prewarm_bodies;
+static std::string g_prewarm_msl_path;
+static bool g_prewarm_started = false;
 
 // --- Format Helpers ---
 static bool is_dxt_format(uint32_t fmt) {
@@ -102,6 +123,9 @@ struct D3D9Buffer {
     uint32_t fvf = 0;
     uint32_t guest_va = 0;
     uint32_t com_va = 0;
+    uint32_t lock_off = 0;
+    uint32_t lock_size = 0;
+    uint32_t lock_flags = 0;
     id<MTLBuffer> mtl_buf = nil;
 };
 
@@ -221,15 +245,32 @@ struct D3D9Device {
     std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> pso_cache;
     std::unordered_map<uint32_t, id<MTLDepthStencilState>> dss_cache;
     std::unordered_map<uint64_t, id<MTLSamplerState>> samp_cache;
-    std::unordered_map<uint64_t, id<MTLFunction>> shader_fn_cache;
+    std::unordered_map<std::string, id<MTLFunction>> shader_fn_cache;
 
-    // Persistent on-disk Metal binary archive for compiled Apple Silicon GPU PSOs
+    // Fast-path resolved state caches (skip FNV-1a + hash lookup when unchanged)
+    bool pso_dirty = true;
+    uint32_t cached_pso_override_stride = 0;
+    __unsafe_unretained id<MTLRenderPipelineState> cached_pso = nil;
+    bool dss_dirty = true;
+    __unsafe_unretained id<MTLDepthStencilState> cached_dss = nil;
+    bool samp_dirty[16] = {
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true
+    };
+    __unsafe_unretained id<MTLSamplerState> cached_samp[16] = {};
+
+    // Persistent on-disk Metal binary archive + combined MSL library pre-warm cache
     id<MTLBinaryArchive> bin_archive = nil;
     std::string bin_archive_path;
     bool bin_archive_dirty = false;
     uint64_t bin_archive_last_dirty_frame = 0;
     uint32_t bin_archive_hits = 0;
     uint32_t bin_archive_misses = 0;
+
+    std::string msl_cache_path;
+    std::unordered_map<std::string, std::string> msl_cache_bodies;
+    bool msl_cache_dirty = false;
+    uint64_t msl_cache_last_dirty_frame = 0;
 
     uint32_t d3d9_com_va = 0;
     uint32_t com_va = 0;
@@ -243,21 +284,23 @@ struct D3D9Device {
     uint32_t ring_off = 0;
 
     // Per-encoder Metal state tracking (reset on every new MTLRenderCommandEncoder)
-    id<MTLRenderPipelineState> enc_pso = nil;
-    id<MTLDepthStencilState>   enc_dss = nil;
+    __unsafe_unretained id<MTLRenderPipelineState> enc_pso = nil;
+    __unsafe_unretained id<MTLDepthStencilState>   enc_dss = nil;
     uint32_t enc_cull = 0xFFFFFFFFu;
     bool enc_vp_valid = false;
     MTLViewport enc_vp = {};
     bool enc_sc_valid = false;
     MTLScissorRect enc_sc = {};
-    id<MTLTexture>      enc_tex[16] = {};
-    id<MTLSamplerState> enc_samp[16] = {};
+    __unsafe_unretained id<MTLTexture>      enc_tex[16] = {};
+    __unsafe_unretained id<MTLSamplerState> enc_samp[16] = {};
     id<MTLBuffer>       enc_vb[8] = {};
     uint32_t            enc_vb_off[8] = {};
     bool enc_vs_f_dirty = true;
+    uint32_t enc_vs_f_bound_cnt = 0;
     bool enc_vs_i_dirty = true;
     bool enc_vs_b_dirty = true;
     bool enc_ps_f_dirty = true;
+    uint32_t enc_ps_f_bound_cnt = 0;
     bool enc_ps_i_dirty = true;
     bool enc_ps_b_dirty = true;
     bool enc_alpha_dirty = true;
@@ -273,8 +316,113 @@ struct D3D9Device {
 
 static D3D9Device* g_active_d3d9_dev = nullptr;
 
+static constexpr const char* kMslShaderPrefix =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n\n"
+    "struct VSOut {\n"
+    "    float4 position [[position]];\n"
+    "    float4 tc0 [[user(tc0)]];\n"
+    "    float4 tc1 [[user(tc1)]];\n"
+    "    float4 tc2 [[user(tc2)]];\n"
+    "    float4 tc3 [[user(tc3)]];\n"
+    "    float4 tc4 [[user(tc4)]];\n"
+    "    float4 tc5 [[user(tc5)]];\n"
+    "    float4 tc6 [[user(tc6)]];\n"
+    "    float4 tc7 [[user(tc7)]];\n"
+    "    float4 tc8 [[user(tc8)]];\n"
+    "    float4 tc9 [[user(tc9)]];\n"
+    "    float4 col0 [[user(col0)]];\n"
+    "    float4 col1 [[user(col1)]];\n"
+    "    float4 fog  [[user(fog)]];\n"
+    "};\n\n"
+    "// --- SCIT_SHADER_BODY ---\n";
+
+static constexpr const char* kMslCacheHeader =
+    "// SCIT_MSL_CACHE_V1\n"
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n\n"
+    "struct VSOut {\n"
+    "    float4 position [[position]];\n"
+    "    float4 tc0 [[user(tc0)]];\n"
+    "    float4 tc1 [[user(tc1)]];\n"
+    "    float4 tc2 [[user(tc2)]];\n"
+    "    float4 tc3 [[user(tc3)]];\n"
+    "    float4 tc4 [[user(tc4)]];\n"
+    "    float4 tc5 [[user(tc5)]];\n"
+    "    float4 tc6 [[user(tc6)]];\n"
+    "    float4 tc7 [[user(tc7)]];\n"
+    "    float4 tc8 [[user(tc8)]];\n"
+    "    float4 tc9 [[user(tc9)]];\n"
+    "    float4 col0 [[user(col0)]];\n"
+    "    float4 col1 [[user(col1)]];\n"
+    "    float4 fog  [[user(fog)]];\n"
+    "};\n\n";
+
+void d3d9_prewarm_shaders_early() {
+    g_scit_prof_frames = (std::getenv("SCIT_PROFILE_FRAMES") != nullptr);
+    if (g_prewarm_started) return;
+    g_prewarm_started = true;
+    if (!g_shared_mtl_dev) g_shared_mtl_dev = MTLCreateSystemDefaultDevice();
+    if (!g_shared_mtl_dev) return;
+
+    namespace fs = std::filesystem;
+    const char* home = std::getenv("HOME");
+    fs::path dir = home ? (fs::path(home) / "Library/Caches/SantaClausInTroubleRecomp")
+                        : fs::path("/tmp/scit_metal_cache");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    fs::path msl_file = dir / "shaders_cache.metal";
+    g_prewarm_msl_path = msl_file.string();
+    if (!fs::exists(msl_file, ec)) return;
+
+    std::ifstream ifs(msl_file, std::ios::binary);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string all_src = ss.str();
+    if (all_src.rfind("// SCIT_MSL_CACHE_V1\n", 0) != 0) return;
+
+    size_t pos = 0;
+    const std::string tag = "// ENTRY ";
+    while ((pos = all_src.find(tag, pos)) != std::string::npos) {
+        size_t nl = all_src.find('\n', pos);
+        if (nl == std::string::npos) break;
+        std::string ename = all_src.substr(pos + tag.size(), nl - (pos + tag.size()));
+        size_t next = all_src.find(tag, nl + 1);
+        std::string body = (next == std::string::npos)
+            ? all_src.substr(nl + 1)
+            : all_src.substr(nl + 1, next - (nl + 1));
+        if (!ename.empty() && !body.empty()) {
+            g_prewarm_bodies[ename] = std::move(body);
+        }
+        pos = (next == std::string::npos) ? all_src.size() : next;
+    }
+    if (g_prewarm_bodies.empty()) return;
+
+    // Compile each cached shader into its OWN MTLLibrary in parallel across all cores!
+    // Per-shader libraries keep identical hashes regardless of future shader additions so
+    // MTLBinaryArchive (pso_cache.metallib) achieves 100% hits permanently.
+    id<MTLDevice> mdev = g_shared_mtl_dev;
+    for (const auto& kv : g_prewarm_bodies) {
+        std::string ename_copy = kv.first;
+        std::string full_src = std::string(kMslShaderPrefix) + kv.second;
+        NSString* ns_src = [NSString stringWithUTF8String:full_src.c_str()];
+        NSString* ns_name = [NSString stringWithUTF8String:ename_copy.c_str()];
+        [mdev newLibraryWithSource:ns_src options:nil completionHandler:^(id<MTLLibrary> lib, NSError* err) {
+            (void)err;
+            if (!lib) return;
+            id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
+            if (fn) {
+                std::lock_guard<std::mutex> lk(g_prewarm_mtx);
+                g_prewarm_fns[ename_copy] = fn;
+            }
+        }];
+    }
+    std::printf("[d3d9_metal] Early parallel pre-warming %zu cached MSL shaders\n", g_prewarm_bodies.size());
+}
+
 static void d3d9_init_binary_archive(D3D9Device* dev) {
     if (!dev || !dev->mtl_dev) return;
+    d3d9_prewarm_shaders_early();
     namespace fs = std::filesystem;
     const char* home = std::getenv("HOME");
     fs::path dir = home ? (fs::path(home) / "Library/Caches/SantaClausInTroubleRecomp")
@@ -283,6 +431,8 @@ static void d3d9_init_binary_archive(D3D9Device* dev) {
     fs::create_directories(dir, ec);
     fs::path cache_file = dir / "pso_cache.metallib";
     dev->bin_archive_path = cache_file.string();
+    dev->msl_cache_path = g_prewarm_msl_path.empty() ? (dir / "shaders_cache.metal").string() : g_prewarm_msl_path;
+    dev->msl_cache_bodies = g_prewarm_bodies;
 
     MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
     NSError* err = nil;
@@ -304,21 +454,54 @@ static void d3d9_init_binary_archive(D3D9Device* dev) {
 
 static void d3d9_flush_shader_cache_impl(bool async) {
     D3D9Device* dev = g_active_d3d9_dev;
-    if (!dev || !dev->bin_archive || !dev->bin_archive_dirty || dev->bin_archive_path.empty()) return;
-    dev->bin_archive_dirty = false;
-    id<MTLBinaryArchive> archive = dev->bin_archive;
+    if (!dev) return;
+    bool save_bin = (dev->bin_archive && dev->bin_archive_dirty && !dev->bin_archive_path.empty());
+    bool save_msl = (dev->msl_cache_dirty && !dev->msl_cache_path.empty() && !dev->msl_cache_bodies.empty());
+    if (!save_bin && !save_msl) return;
+
+    id<MTLBinaryArchive> archive = save_bin ? dev->bin_archive : nil;
     std::string dst_path = dev->bin_archive_path;
     uint32_t hits = dev->bin_archive_hits;
     uint32_t misses = dev->bin_archive_misses;
-    auto do_save = [archive, dst_path, hits, misses]() {
+    if (save_bin) dev->bin_archive_dirty = false;
+
+    std::string msl_dst_path = dev->msl_cache_path;
+    std::string msl_combined;
+    size_t msl_cnt = 0;
+    if (save_msl) {
+        dev->msl_cache_dirty = false;
+        msl_cnt = dev->msl_cache_bodies.size();
+        msl_combined.reserve(msl_cnt * 2048u);
+        msl_combined += kMslCacheHeader;
+        for (const auto& kv : dev->msl_cache_bodies) {
+            msl_combined += "// ENTRY ";
+            msl_combined += kv.first;
+            msl_combined += "\n";
+            msl_combined += kv.second;
+            if (!kv.second.empty() && kv.second.back() != '\n') msl_combined += "\n";
+        }
+    }
+
+    auto do_save = [archive, dst_path, hits, misses, save_bin, save_msl, msl_dst_path, msl_combined = std::move(msl_combined), msl_cnt]() {
         @autoreleasepool {
-            std::string tmp_path = dst_path + ".tmp";
-            NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
-            NSError* err = nil;
-            if ([archive serializeToURL:tmp_url error:&err]) {
-                std::rename(tmp_path.c_str(), dst_path.c_str());
-                std::printf("[d3d9_metal] Saved Metal binary PSO cache (%u hits, %u newly cached)\n",
-                            hits, misses);
+            if (save_msl) {
+                std::string tmp_msl = msl_dst_path + ".tmp";
+                if (FILE* f = std::fopen(tmp_msl.c_str(), "wb")) {
+                    std::fwrite(msl_combined.data(), 1, msl_combined.size(), f);
+                    std::fclose(f);
+                    std::rename(tmp_msl.c_str(), msl_dst_path.c_str());
+                    std::printf("[d3d9_metal] Saved combined MSL shader cache (%zu shaders)\n", msl_cnt);
+                }
+            }
+            if (save_bin && archive) {
+                std::string tmp_path = dst_path + ".tmp";
+                NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+                NSError* err = nil;
+                if ([archive serializeToURL:tmp_url error:&err]) {
+                    std::rename(tmp_path.c_str(), dst_path.c_str());
+                    std::printf("[d3d9_metal] Saved Metal binary PSO cache (%u hits, %u newly cached)\n",
+                                hits, misses);
+                }
             }
         }
     };
@@ -371,9 +554,11 @@ static void dev_reset_encoder_cache(D3D9Device* dev) {
     for (int i = 0; i < 16; i++) { dev->enc_tex[i] = nil; dev->enc_samp[i] = nil; }
     for (int i = 0; i < 8; i++)  { dev->enc_vb[i] = nil;  dev->enc_vb_off[i] = 0xFFFFFFFFu; }
     dev->enc_vs_f_dirty = true;
+    dev->enc_vs_f_bound_cnt = 0;
     dev->enc_vs_i_dirty = true;
     dev->enc_vs_b_dirty = true;
     dev->enc_ps_f_dirty = true;
+    dev->enc_ps_f_bound_cnt = 0;
     dev->enc_ps_i_dirty = true;
     dev->enc_ps_b_dirty = true;
     dev->enc_alpha_dirty = true;
@@ -409,15 +594,16 @@ static void dev_ensure_drawable(D3D9Device* dev) {
     }
 }
 
-static id<MTLTexture> surface_get_mtl_tex(D3D9Device* dev, D3D9Surface* s) {
-    if (!s) return nil;
+static inline void* surface_get_mtl_tex_raw(D3D9Device* dev, D3D9Surface* s) {
+    if (!s) return nullptr;
     if (s->is_backbuffer) {
-        dev_ensure_drawable(dev);
-        return dev->drawable ? dev->drawable.texture : nil;
+        if (__builtin_expect(!dev->drawable, 0)) dev_ensure_drawable(dev);
+        return dev->drawable ? (__bridge void*)dev->drawable.texture : nullptr;
     }
-    if (s->parent_tex) return s->parent_tex->mtl_tex;
-    return s->mtl_tex;
+    if (s->parent_tex) return (__bridge void*)s->parent_tex->mtl_tex;
+    return (__bridge void*)s->mtl_tex;
 }
+#define SURFACE_MTL_TEX(dev, s) ((__bridge id<MTLTexture>)surface_get_mtl_tex_raw((dev), (s)))
 
 static void dev_ensure_encoder(D3D9Device* dev) {
     if (dev->encoder && !dev->encoder_dirty) return;
@@ -428,7 +614,7 @@ static void dev_ensure_encoder(D3D9Device* dev) {
     bool any_rt = false;
     for (int i = 0; i < 4; i++) {
         if (!dev->rt[i]) continue;
-        id<MTLTexture> t = surface_get_mtl_tex(dev, dev->rt[i]);
+        __unsafe_unretained id<MTLTexture> t = SURFACE_MTL_TEX(dev, dev->rt[i]);
         if (!t) continue;
         rpd.colorAttachments[i].texture = t;
         rpd.colorAttachments[i].level = dev->rt[i]->mip_level;
@@ -441,7 +627,7 @@ static void dev_ensure_encoder(D3D9Device* dev) {
     if (!any_rt) return;
 
     if (dev->ds) {
-        id<MTLTexture> dt = surface_get_mtl_tex(dev, dev->ds);
+        __unsafe_unretained id<MTLTexture> dt = SURFACE_MTL_TEX(dev, dev->ds);
         if (dt) {
             rpd.depthAttachment.texture = dt;
             rpd.depthAttachment.loadAction = dev->pending_clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -675,12 +861,14 @@ fragment PSOut fb_ps(VSOut pin [[stage_in]], texture2d<float> tex_0 [[texture(0)
     dev->fallback_vs = new D3D9Shader();
     dev->fallback_vs->mtl_fn = [lib newFunctionWithName:@"fb_vs"];
     dev->fallback_vs->compiled.vs_attr_mask = (1u << 0) | (1u << 8) | (1u << 18);
+    dev->fallback_vs->compiled.max_const_f = 256;
     dev->fallback_vs->hash = 0xFB000001ull;
     dev->fallback_ps = new D3D9Shader();
     dev->fallback_ps->is_pixel = true;
     dev->fallback_ps->compiled.sampler_mask = 1u;
     dev->fallback_ps->compiled.sampler_kinds[0] = SAMP_2D;
     dev->fallback_ps->compiled.num_color_outputs = 1;
+    dev->fallback_ps->compiled.max_const_f = 4;
     dev->fallback_ps->mtl_fn = [lib newFunctionWithName:@"fb_ps"];
     dev->fallback_ps->hash = 0xFB000002ull;
 }
@@ -819,7 +1007,7 @@ static MTLVertexDescriptor* build_vertex_descriptor(D3D9Device* dev, D3D9Shader*
     return vd;
 }
 
-static id<MTLRenderPipelineState> get_or_build_pso(D3D9Device* dev, uint32_t override_stride) {
+static void ensure_pso_cached(D3D9Device* dev, uint32_t override_stride) {
     D3D9Shader* vs = (dev->cur_vs && !dev->cur_vs->is_pixel && dev->cur_vs->mtl_fn) ? dev->cur_vs : dev->fallback_vs;
     D3D9Shader* ps = (dev->cur_ps && dev->cur_ps->is_pixel && dev->cur_ps->mtl_fn) ? dev->cur_ps : dev->fallback_ps;
 
@@ -842,16 +1030,21 @@ static id<MTLRenderPipelineState> get_or_build_pso(D3D9Device* dev, uint32_t ove
     key.fvf = dev->cur_vdecl ? 0 : dev->cur_fvf;
     key.stride0 = override_stride ? override_stride : dev->streams[0].stride;
     for (int i = 0; i < 4; i++) {
-        id<MTLTexture> t = surface_get_mtl_tex(dev, dev->rt[i]);
+        __unsafe_unretained id<MTLTexture> t = SURFACE_MTL_TEX(dev, dev->rt[i]);
         key.rt_fmt[i] = t ? (uint32_t)t.pixelFormat : 0;
     }
-    id<MTLTexture> dt = surface_get_mtl_tex(dev, dev->ds);
+    __unsafe_unretained id<MTLTexture> dt = SURFACE_MTL_TEX(dev, dev->ds);
     key.ds_fmt = dt ? (uint32_t)dt.pixelFormat : 0;
     key.blend_key = blend_key;
     key.alpha_blend_key = alpha_blend_key;
 
     auto it = dev->pso_cache.find(key);
-    if (it != dev->pso_cache.end()) return it->second;
+    if (__builtin_expect(it != dev->pso_cache.end(), 1)) {
+        dev->cached_pso = it->second;
+        dev->cached_pso_override_stride = override_stride;
+        dev->pso_dirty = false;
+        return;
+    }
 
     MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
     pdesc.vertexFunction = vs->mtl_fn;
@@ -883,6 +1076,7 @@ static id<MTLRenderPipelineState> get_or_build_pso(D3D9Device* dev, uint32_t ove
         }
     }
 
+    uint64_t pso_t0 = g_scit_prof_frames ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     NSError* err = nil;
     id<MTLRenderPipelineState> pso = nil;
     if (dev->bin_archive) {
@@ -908,29 +1102,39 @@ static id<MTLRenderPipelineState> get_or_build_pso(D3D9Device* dev, uint32_t ove
     } else {
         pso = [dev->mtl_dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
     }
+    if (pso_t0) {
+        g_scit_prof_pso_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - pso_t0, std::memory_order_relaxed);
+    }
     if (!pso && err) {
         std::fprintf(stderr, "[d3d9_metal] PSO build error (vs=%016llx ps=%016llx): %s\n",
                      (unsigned long long)vs->hash, (unsigned long long)ps->hash,
                      [[err localizedDescription] UTF8String]);
     }
     dev->pso_cache[key] = pso;
-    return pso;
+    dev->cached_pso = pso;
+    dev->cached_pso_override_stride = override_stride;
+    dev->pso_dirty = false;
 }
 
-static id<MTLDepthStencilState> get_or_build_dss(D3D9Device* dev) {
+static void ensure_dss_cached(D3D9Device* dev) {
     uint32_t z_en  = dev->render_states[7] ? 1u : 0u;
     uint32_t z_wr  = dev->render_states[14] ? 1u : 0u;
     uint32_t z_fn  = dev->render_states[23] ? dev->render_states[23] : 4u; // LESSEQUAL
     uint32_t key = z_en | (z_wr << 1) | (z_fn << 2);
     auto it = dev->dss_cache.find(key);
-    if (it != dev->dss_cache.end()) return it->second;
+    if (__builtin_expect(it != dev->dss_cache.end(), 1)) {
+        dev->cached_dss = it->second;
+        dev->dss_dirty = false;
+        return;
+    }
 
     MTLDepthStencilDescriptor* d = [[MTLDepthStencilDescriptor alloc] init];
     d.depthCompareFunction = z_en ? d3d9_cmp_to_mtl(z_fn) : MTLCompareFunctionAlways;
     d.depthWriteEnabled = (z_en && z_wr) ? YES : NO;
     id<MTLDepthStencilState> st = [dev->mtl_dev newDepthStencilStateWithDescriptor:d];
     dev->dss_cache[key] = st;
-    return st;
+    dev->cached_dss = st;
+    dev->dss_dirty = false;
 }
 
 static MTLSamplerAddressMode d3d9_addr_to_mtl(uint32_t a) {
@@ -943,7 +1147,7 @@ static MTLSamplerAddressMode d3d9_addr_to_mtl(uint32_t a) {
     }
 }
 
-static id<MTLSamplerState> get_or_build_sampler(D3D9Device* dev, int slot) {
+static void ensure_sampler_cached(D3D9Device* dev, int slot) {
     uint32_t au = dev->sampler_states[slot][1]; if (!au) au = 1;
     uint32_t av = dev->sampler_states[slot][2]; if (!av) av = 1;
     uint32_t aw = dev->sampler_states[slot][3]; if (!aw) aw = 1;
@@ -952,7 +1156,11 @@ static id<MTLSamplerState> get_or_build_sampler(D3D9Device* dev, int slot) {
     uint32_t mip = dev->sampler_states[slot][7];
     uint64_t key = au | (av << 4) | (aw << 8) | (mag << 12) | (min << 16) | (mip << 20);
     auto it = dev->samp_cache.find(key);
-    if (it != dev->samp_cache.end()) return it->second;
+    if (__builtin_expect(it != dev->samp_cache.end(), 1)) {
+        dev->cached_samp[slot] = it->second;
+        dev->samp_dirty[slot] = false;
+        return;
+    }
 
     MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
     sd.sAddressMode = d3d9_addr_to_mtl(au);
@@ -964,23 +1172,31 @@ static id<MTLSamplerState> get_or_build_sampler(D3D9Device* dev, int slot) {
     sd.maxAnisotropy = (min == 3 || mag == 3) ? 4 : 1;
     id<MTLSamplerState> st = [dev->mtl_dev newSamplerStateWithDescriptor:sd];
     dev->samp_cache[key] = st;
-    return st;
+    dev->cached_samp[slot] = st;
+    dev->samp_dirty[slot] = false;
 }
 
 static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride) {
     dev_ensure_encoder(dev);
-    if (!dev->encoder) return false;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = dev->encoder;
+    if (!enc) return false;
 
-    id<MTLRenderPipelineState> pso = get_or_build_pso(dev, override_stride);
+    if (__builtin_expect(dev->pso_dirty || override_stride != dev->cached_pso_override_stride || dev->cached_pso == nil, 0)) {
+        ensure_pso_cached(dev, override_stride);
+    }
+    __unsafe_unretained id<MTLRenderPipelineState> pso = dev->cached_pso;
     if (!pso) return false;
     if (pso != dev->enc_pso) {
-        [dev->encoder setRenderPipelineState:pso];
+        [enc setRenderPipelineState:pso];
         dev->enc_pso = pso;
     }
     if (dev->ds) {
-        id<MTLDepthStencilState> dss = get_or_build_dss(dev);
+        if (__builtin_expect(dev->dss_dirty || dev->cached_dss == nil, 0)) {
+            ensure_dss_cached(dev);
+        }
+        __unsafe_unretained id<MTLDepthStencilState> dss = dev->cached_dss;
         if (dss != dev->enc_dss) {
-            [dev->encoder setDepthStencilState:dss];
+            [enc setDepthStencilState:dss];
             dev->enc_dss = dss;
         }
     }
@@ -990,12 +1206,12 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
         vp.originX != dev->enc_vp.originX || vp.originY != dev->enc_vp.originY ||
         vp.width   != dev->enc_vp.width   || vp.height  != dev->enc_vp.height  ||
         vp.znear   != dev->enc_vp.znear   || vp.zfar    != dev->enc_vp.zfar) {
-        [dev->encoder setViewport:vp];
+        [enc setViewport:vp];
         dev->enc_vp = vp;
         dev->enc_vp_valid = true;
     }
 
-    id<MTLTexture> rt0 = surface_get_mtl_tex(dev, dev->rt[0]);
+    __unsafe_unretained id<MTLTexture> rt0 = SURFACE_MTL_TEX(dev, dev->rt[0]);
     NSUInteger rw = rt0 ? rt0.width : dev->bb_width;
     NSUInteger rh = rt0 ? rt0.height : dev->bb_height;
     MTLScissorRect sr = { 0, 0, rw, rh };
@@ -1015,19 +1231,22 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
     if (have_sr && (!dev->enc_sc_valid ||
                     sr.x != dev->enc_sc.x || sr.y != dev->enc_sc.y ||
                     sr.width != dev->enc_sc.width || sr.height != dev->enc_sc.height)) {
-        [dev->encoder setScissorRect:sr];
+        [enc setScissorRect:sr];
         dev->enc_sc = sr;
         dev->enc_sc_valid = true;
     }
 
     uint32_t cull = dev->render_states[22]; // D3DRS_CULLMODE: 1=NONE, 2=CW, 3=CCW
     if (cull != dev->enc_cull) {
-        [dev->encoder setCullMode:(cull == 2) ? MTLCullModeFront : (cull == 3) ? MTLCullModeBack : MTLCullModeNone];
+        [enc setCullMode:(cull == 2) ? MTLCullModeFront : (cull == 3) ? MTLCullModeBack : MTLCullModeNone];
         dev->enc_cull = cull;
     }
 
+    D3D9Shader* vs = (dev->cur_vs && !dev->cur_vs->is_pixel && dev->cur_vs->mtl_fn) ? dev->cur_vs : dev->fallback_vs;
+    D3D9Shader* ps = (dev->cur_ps && dev->cur_ps->is_pixel && dev->cur_ps->mtl_fn) ? dev->cur_ps : dev->fallback_ps;
+
     // If using fallback VS, populate c[252] for XYZRHW quads
-    if (!dev->cur_vs || dev->cur_vs->is_pixel || !dev->cur_vs->mtl_fn) {
+    if (vs == dev->fallback_vs) {
         float inv_w = 1.0f / std::max(1.0f, dev->vp_w);
         float inv_h = 1.0f / std::max(1.0f, dev->vp_h);
         float is_rhw = ((dev->cur_fvf & 0x0E) == 0x04) ? 1.0f : 0.0f;
@@ -1039,30 +1258,34 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
         }
     }
 
-    // Bind shader constant buffers only when dirty
-    if (dev->enc_vs_f_dirty) {
-        [dev->encoder setVertexBytes:dev->vs_const_f length:sizeof(dev->vs_const_f) atIndex:0];
+    // Bind only the exact range of shader float constants referenced by the active shader
+    uint32_t want_vs_cnt = vs->compiled.max_const_f;
+    if (dev->enc_vs_f_dirty || want_vs_cnt > dev->enc_vs_f_bound_cnt) {
+        [enc setVertexBytes:dev->vs_const_f length:(size_t)want_vs_cnt * 16u atIndex:0];
         dev->enc_vs_f_dirty = false;
+        dev->enc_vs_f_bound_cnt = want_vs_cnt;
     }
     if (dev->enc_vs_i_dirty) {
-        [dev->encoder setVertexBytes:dev->vs_const_i length:sizeof(dev->vs_const_i) atIndex:1];
+        [enc setVertexBytes:dev->vs_const_i length:sizeof(dev->vs_const_i) atIndex:1];
         dev->enc_vs_i_dirty = false;
     }
     if (dev->enc_vs_b_dirty) {
-        [dev->encoder setVertexBytes:dev->vs_const_b length:sizeof(dev->vs_const_b) atIndex:2];
+        [enc setVertexBytes:dev->vs_const_b length:sizeof(dev->vs_const_b) atIndex:2];
         dev->enc_vs_b_dirty = false;
     }
 
-    if (dev->enc_ps_f_dirty) {
-        [dev->encoder setFragmentBytes:dev->ps_const_f length:sizeof(dev->ps_const_f) atIndex:0];
+    uint32_t want_ps_cnt = ps->compiled.max_const_f;
+    if (dev->enc_ps_f_dirty || want_ps_cnt > dev->enc_ps_f_bound_cnt) {
+        [enc setFragmentBytes:dev->ps_const_f length:(size_t)want_ps_cnt * 16u atIndex:0];
         dev->enc_ps_f_dirty = false;
+        dev->enc_ps_f_bound_cnt = want_ps_cnt;
     }
     if (dev->enc_ps_i_dirty) {
-        [dev->encoder setFragmentBytes:dev->ps_const_i length:sizeof(dev->ps_const_i) atIndex:1];
+        [enc setFragmentBytes:dev->ps_const_i length:sizeof(dev->ps_const_i) atIndex:1];
         dev->enc_ps_i_dirty = false;
     }
     if (dev->enc_ps_b_dirty) {
-        [dev->encoder setFragmentBytes:dev->ps_const_b length:sizeof(dev->ps_const_b) atIndex:2];
+        [enc setFragmentBytes:dev->ps_const_b length:sizeof(dev->ps_const_b) atIndex:2];
         dev->enc_ps_b_dirty = false;
     }
     if (dev->enc_alpha_dirty) {
@@ -1072,17 +1295,16 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
             (float)(dev->render_states[25] ? dev->render_states[25] : 8u),
             0.0f
         };
-        [dev->encoder setFragmentBytes:alpha_test length:sizeof(alpha_test) atIndex:3];
+        [enc setFragmentBytes:alpha_test length:sizeof(alpha_test) atIndex:3];
         dev->enc_alpha_dirty = false;
     }
 
     // Bind fragment textures & samplers only when changed
-    D3D9Shader* ps = (dev->cur_ps && dev->cur_ps->is_pixel && dev->cur_ps->mtl_fn) ? dev->cur_ps : dev->fallback_ps;
     uint32_t smask = ps->compiled.sampler_mask;
     for (int s = 0; smask; s++, smask >>= 1) {
         if (!(smask & 1u)) continue;
         D3D9SamplerKind want = ps->compiled.sampler_kinds[s];
-        id<MTLTexture> t = nil;
+        __unsafe_unretained id<MTLTexture> t = nil;
         if (dev->textures[s] && dev->textures[s]->mtl_tex) {
             MTLTextureType tt = dev->textures[s]->mtl_tex.textureType;
             bool ok = (want == SAMP_CUBE && tt == MTLTextureTypeCube) ||
@@ -1092,12 +1314,15 @@ static bool dev_bind_common_draw_state(D3D9Device* dev, uint32_t override_stride
         }
         if (!t) t = (want == SAMP_CUBE) ? dev->dummy_tex_cube : (want == SAMP_VOLUME) ? dev->dummy_tex_3d : dev->dummy_tex_2d;
         if (t != dev->enc_tex[s]) {
-            [dev->encoder setFragmentTexture:t atIndex:s];
+            [enc setFragmentTexture:t atIndex:s];
             dev->enc_tex[s] = t;
         }
-        id<MTLSamplerState> samp = get_or_build_sampler(dev, s);
+        if (__builtin_expect(dev->samp_dirty[s] || dev->cached_samp[s] == nil, 0)) {
+            ensure_sampler_cached(dev, s);
+        }
+        __unsafe_unretained id<MTLSamplerState> samp = dev->cached_samp[s];
         if (samp != dev->enc_samp[s]) {
-            [dev->encoder setFragmentSamplerState:samp atIndex:s];
+            [enc setFragmentSamplerState:samp atIndex:s];
             dev->enc_samp[s] = samp;
         }
     }
@@ -1131,20 +1356,29 @@ static void com_ok7(CpuCtx* ctx)     { ret_stdcall(ctx, 7, 0); }
 // --- VertexBuffer / IndexBuffer methods ---
 static void buf_Lock(CpuCtx* ctx) {
     D3D9Buffer* b = (D3D9Buffer*)com_get_host_ptr(stack_arg(ctx, 0));
-    uint32_t off = stack_arg(ctx, 1);
-    uint32_t pp  = stack_arg(ctx, 3);
-    if (b && pp) MEM32(pp) = b->guest_va + off;
+    uint32_t off   = stack_arg(ctx, 1);
+    uint32_t sz    = stack_arg(ctx, 2);
+    uint32_t pp    = stack_arg(ctx, 3);
+    uint32_t flags = stack_arg(ctx, 4);
+    if (b) {
+        b->lock_off   = off;
+        b->lock_size  = sz;
+        b->lock_flags = flags;
+        if (pp) MEM32(pp) = b->guest_va + off;
+    }
     ret_stdcall(ctx, 5, 0);
 }
 static void buf_Unlock(CpuCtx* ctx) {
     D3D9Buffer* b = (D3D9Buffer*)com_get_host_ptr(stack_arg(ctx, 0));
-    if (b && b->mtl_buf && b->guest_va) {
-        if (b->bound_in_cmd && b->dev && b->dev->mtl_dev) {
+    if (b && b->mtl_buf && b->guest_va && !(b->lock_flags & 0x10u /*D3DLOCK_READONLY*/)) {
+        uint32_t off = std::min(b->lock_off, b->size);
+        uint32_t len = (b->lock_size == 0) ? (b->size - off) : std::min(b->lock_size, b->size - off);
+        if (b->bound_in_cmd && !(b->lock_flags & 0x1000u /*D3DLOCK_NOOVERWRITE*/) && b->dev && b->dev->mtl_dev) {
             // Buffer was already referenced by an in-flight draw in this command buffer; allocate fresh storage so prior draws keep their vertices/indices!
             b->mtl_buf = [b->dev->mtl_dev newBufferWithBytes:MEM_PTR(b->guest_va) length:b->size options:MTLResourceStorageModeShared];
             b->bound_in_cmd = false;
-        } else {
-            std::memcpy([b->mtl_buf contents], MEM_PTR(b->guest_va), b->size);
+        } else if (len > 0) {
+            std::memcpy((uint8_t*)[b->mtl_buf contents] + off, MEM_PTR(b->guest_va + off), len);
         }
     }
     ret_stdcall(ctx, 1, 0);
@@ -1516,7 +1750,7 @@ static void dev_Present(CpuCtx* ctx) {
     @autoreleasepool {
         dev_end_encoder(dev);
         id<MTLTexture> cap_tex = nil;
-        const char* cap_dir = std::getenv("SCIT_CAPTURE_DIR");
+        static const char* cap_dir = std::getenv("SCIT_CAPTURE_DIR");
         uint64_t next_frame = dev->frame_count + 1;
         bool want_cap = (cap_dir && (next_frame == 10 || next_frame == 150));
         if (dev->cmd_buf) {
@@ -1539,7 +1773,28 @@ static void dev_Present(CpuCtx* ctx) {
         dev->ring_idx = (dev->ring_idx + 1u) % 3u;
         dev->ring_off = 0;
         dev->frame_count++;
-        if (dev->bin_archive_dirty && (dev->frame_count - dev->bin_archive_last_dirty_frame) >= 90) {
+        if (g_scit_prof_frames && dev->frame_count <= 140) {
+            static uint64_t prev_ns = 0;
+            uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t sl_ns = g_scit_prof_sleep_ns.exchange(0, std::memory_order_relaxed);
+            uint64_t wt_ns = g_scit_prof_wait_ns.exchange(0, std::memory_order_relaxed);
+            uint64_t fm_ns = g_scit_prof_fmod_ns.exchange(0, std::memory_order_relaxed);
+            uint64_t sh_ns = g_scit_prof_shader_ns.exchange(0, std::memory_order_relaxed);
+            uint64_t ps_ns = g_scit_prof_pso_ns.exchange(0, std::memory_order_relaxed);
+            if (prev_ns) {
+                double ms = (double)(now_ns - prev_ns) / 1e6;
+                if (ms >= 20.0) {
+                    std::fprintf(stderr, "[PROF] frame %3llu: %.1f ms (sleep=%.1f wait=%.1f fmod=%.1f sh=%.1f pso=%.1f | draws=%llu shaders=%u tex=%u)\n",
+                                 (unsigned long long)dev->frame_count, ms,
+                                 sl_ns / 1e6, wt_ns / 1e6, fm_ns / 1e6, sh_ns / 1e6, ps_ns / 1e6,
+                                 (unsigned long long)dev->api_draw_calls, dev->shader_ok, dev->tex_count);
+                }
+            }
+            prev_ns = now_ns;
+        }
+        bool flush_bin = (dev->bin_archive_dirty && (dev->frame_count - dev->bin_archive_last_dirty_frame) >= 90);
+        bool flush_msl = (dev->msl_cache_dirty && (dev->frame_count - dev->msl_cache_last_dirty_frame) >= 90);
+        if (flush_bin || flush_msl) {
             d3d9_flush_shader_cache_impl(true);
         }
         if (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % 60) == 0) {
@@ -1547,7 +1802,7 @@ static void dev_Present(CpuCtx* ctx) {
                         (unsigned long long)dev->frame_count, (unsigned long long)dev->api_draw_calls,
                         (unsigned long long)dev->draw_count, dev->shader_ok, dev->shader_count, dev->tex_count);
         }
-        win32_pump_sdl_events();
+        win32_pump_sdl_events_force();
     }
     ret_stdcall(ctx, 5, 0);
 }
@@ -1641,8 +1896,8 @@ static void dev_StretchRect(CpuCtx* ctx) {
     D3D9Surface* src = (D3D9Surface*)com_get_host_ptr(stack_arg(ctx, 1));
     D3D9Surface* dst = (D3D9Surface*)com_get_host_ptr(stack_arg(ctx, 3));
     if (src && dst) {
-        id<MTLTexture> st = surface_get_mtl_tex(dev, src);
-        id<MTLTexture> dt = surface_get_mtl_tex(dev, dst);
+        __unsafe_unretained id<MTLTexture> st = SURFACE_MTL_TEX(dev, src);
+        __unsafe_unretained id<MTLTexture> dt = SURFACE_MTL_TEX(dev, dst);
         if (st && dt && st.pixelFormat == dt.pixelFormat && st.width == dt.width && st.height == dt.height) {
             dev_end_encoder(dev);
             dev_ensure_cmd_buf(dev);
@@ -1662,6 +1917,7 @@ static void dev_SetRenderTarget(CpuCtx* ctx) {
     if (idx < 4 && dev->rt[idx] != s) {
         dev_end_encoder(dev);
         dev->rt[idx] = s;
+        dev->pso_dirty = true;
         if (idx == 0 && s) { dev->vp_x = 0; dev->vp_y = 0; dev->vp_w = (float)s->width; dev->vp_h = (float)s->height; }
     }
     ret_stdcall(ctx, 3, 0);
@@ -1675,7 +1931,7 @@ static void dev_GetRenderTarget(CpuCtx* ctx) {
 static void dev_SetDepthStencilSurface(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     D3D9Surface* s = (D3D9Surface*)com_get_host_ptr(stack_arg(ctx, 1));
-    if (dev->ds != s) { dev_end_encoder(dev); dev->ds = s; }
+    if (dev->ds != s) { dev_end_encoder(dev); dev->ds = s; dev->pso_dirty = true; }
     ret_stdcall(ctx, 2, 0);
 }
 static void dev_GetDepthStencilSurface(CpuCtx* ctx) {
@@ -1739,10 +1995,20 @@ static void dev_GetViewport(CpuCtx* ctx) {
 static void dev_SetRenderState(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t st = stack_arg(ctx, 1), val = stack_arg(ctx, 2);
-    if (st < 256) {
-        if (dev->render_states[st] != val) {
-            dev->render_states[st] = val;
-            if (st == 15 || st == 24 || st == 25) dev->enc_alpha_dirty = true;
+    if (st < 256 && dev->render_states[st] != val) {
+        dev->render_states[st] = val;
+        switch (st) {
+            case 15: case 24: case 25:
+                dev->enc_alpha_dirty = true;
+                break;
+            case 7: case 14: case 23:
+                dev->dss_dirty = true;
+                break;
+            case 19: case 20: case 27: case 168: case 171:
+            case 206: case 207: case 208: case 209:
+                dev->pso_dirty = true;
+                break;
+            default: break;
         }
     }
     ret_stdcall(ctx, 3, 0);
@@ -1769,7 +2035,10 @@ static void dev_GetTexture(CpuCtx* ctx) {
 static void dev_SetSamplerState(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t s = stack_arg(ctx, 1), t = stack_arg(ctx, 2), v = stack_arg(ctx, 3);
-    if (s < 16 && t < 16) dev->sampler_states[s][t] = v;
+    if (s < 16 && t < 16 && dev->sampler_states[s][t] != v) {
+        dev->sampler_states[s][t] = v;
+        if (t <= 7) dev->samp_dirty[s] = true;
+    }
     ret_stdcall(ctx, 4, 0);
 }
 static void dev_GetSamplerState(CpuCtx* ctx) {
@@ -1799,22 +2068,24 @@ static void dev_ValidateDevice(CpuCtx* ctx) {
 static void debug_trace_draw(D3D9Device*, const char*, uint32_t, uint32_t, uint32_t) {}
 
 static inline void dev_bind_vertex_streams(D3D9Device* dev) {
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = dev->encoder;
     for (int s = 0; s < 8; s++) {
-        id<MTLBuffer> want_buf = nil;
+        __unsafe_unretained id<MTLBuffer> want_buf = nil;
         uint32_t want_off = 0;
-        if (dev->streams[s].vb && dev->streams[s].vb->mtl_buf) {
-            if (!dev->streams[s].vb->bound_in_cmd) {
-                dev->streams[s].vb->bound_in_cmd = true;
-                dev->frame_bound_bufs.push_back(dev->streams[s].vb);
+        D3D9Buffer* vb = dev->streams[s].vb;
+        if (vb && vb->mtl_buf) {
+            if (__builtin_expect(!vb->bound_in_cmd, 0)) {
+                vb->bound_in_cmd = true;
+                dev->frame_bound_bufs.push_back(vb);
             }
-            want_buf = dev->streams[s].vb->mtl_buf;
+            want_buf = vb->mtl_buf;
             want_off = dev->streams[s].offset;
         } else if (dev->dummy_zero_vb) {
             want_buf = dev->dummy_zero_vb;
             want_off = 0;
         }
         if (want_buf && (want_buf != dev->enc_vb[s] || want_off != dev->enc_vb_off[s])) {
-            [dev->encoder setVertexBuffer:want_buf offset:want_off atIndex:8 + s];
+            [enc setVertexBuffer:want_buf offset:want_off atIndex:8 + s];
             dev->enc_vb[s] = want_buf;
             dev->enc_vb_off[s] = want_off;
         }
@@ -1940,7 +2211,11 @@ static void dev_CreateVertexDeclaration(CpuCtx* ctx) {
 }
 static void dev_SetVertexDeclaration(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
-    dev->cur_vdecl = (D3D9VertexDecl*)com_get_host_ptr(stack_arg(ctx, 1));
+    D3D9VertexDecl* vd = (D3D9VertexDecl*)com_get_host_ptr(stack_arg(ctx, 1));
+    if (dev->cur_vdecl != vd) {
+        dev->cur_vdecl = vd;
+        dev->pso_dirty = true;
+    }
     ret_stdcall(ctx, 2, 0);
 }
 static void dev_GetVertexDeclaration(CpuCtx* ctx) {
@@ -1951,8 +2226,12 @@ static void dev_GetVertexDeclaration(CpuCtx* ctx) {
 }
 static void dev_SetFVF(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
-    dev->cur_fvf = stack_arg(ctx, 1);
-    dev->cur_vdecl = nullptr;
+    uint32_t fvf = stack_arg(ctx, 1);
+    if (dev->cur_fvf != fvf || dev->cur_vdecl != nullptr) {
+        dev->cur_fvf = fvf;
+        dev->cur_vdecl = nullptr;
+        dev->pso_dirty = true;
+    }
     ret_stdcall(ctx, 2, 0);
 }
 static void dev_GetFVF(CpuCtx* ctx) {
@@ -1979,30 +2258,53 @@ static D3D9Shader* compile_d3d9_shader_obj(D3D9Device* dev, const uint32_t* toke
             }
         }
         if (dev->mtl_dev) {
-            uint64_t fn_key = sh->hash ^ (is_pixel ? 0x9E3779B97F4A7C15ull : 0ull);
-            auto fit = dev->shader_fn_cache.find(fn_key);
+            uint64_t sh_t0 = g_scit_prof_frames ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+            const std::string& ename_str = sh->compiled.entry_name;
+            auto fit = dev->shader_fn_cache.find(ename_str);
             if (fit != dev->shader_fn_cache.end() && fit->second) {
                 sh->mtl_fn = fit->second;
                 dev->shader_ok++;
             } else {
-                NSString* src = [NSString stringWithUTF8String:sh->compiled.msl_source.c_str()];
-                NSError* err = nil;
-                id<MTLLibrary> lib = [dev->mtl_dev newLibraryWithSource:src options:nil error:&err];
-                if (lib) {
-                    NSString* ename = [NSString stringWithUTF8String:sh->compiled.entry_name.c_str()];
-                    sh->mtl_fn = [lib newFunctionWithName:ename];
-                    if (sh->mtl_fn) {
-                        dev->shader_fn_cache[fn_key] = sh->mtl_fn;
+                // Check early parallel per-shader pre-warm map (instant 0ms hit!)
+                {
+                    std::lock_guard<std::mutex> lk(g_prewarm_mtx);
+                    auto pit = g_prewarm_fns.find(ename_str);
+                    if (pit != g_prewarm_fns.end() && pit->second) {
+                        sh->mtl_fn = pit->second;
+                        dev->shader_fn_cache[ename_str] = sh->mtl_fn;
                         dev->shader_ok++;
                     }
-                } else {
-                    dev->shader_fail++;
-                    if (dev->shader_fail <= 10) {
-                        std::fprintf(stderr, "[d3d9_metal] MSL compile failed (%s %u.%u): %s\n",
-                                     is_pixel ? "ps" : "vs", sh->compiled.major_ver, sh->compiled.minor_ver,
-                                     err ? [[err localizedDescription] UTF8String] : "?");
+                }
+                if (!sh->mtl_fn) {
+                    NSString* ename = [NSString stringWithUTF8String:ename_str.c_str()];
+                    NSString* src = [NSString stringWithUTF8String:sh->compiled.msl_source.c_str()];
+                    NSError* err = nil;
+                    id<MTLLibrary> lib = [dev->mtl_dev newLibraryWithSource:src options:nil error:&err];
+                    if (lib) {
+                        sh->mtl_fn = [lib newFunctionWithName:ename];
+                        if (sh->mtl_fn) {
+                            dev->shader_fn_cache[ename_str] = sh->mtl_fn;
+                            dev->shader_ok++;
+                            const std::string marker = "// --- SCIT_SHADER_BODY ---\n";
+                            size_t mpos = sh->compiled.msl_source.find(marker);
+                            if (mpos != std::string::npos && dev->msl_cache_bodies.find(ename_str) == dev->msl_cache_bodies.end()) {
+                                dev->msl_cache_bodies[ename_str] = sh->compiled.msl_source.substr(mpos + marker.size());
+                                dev->msl_cache_dirty = true;
+                                dev->msl_cache_last_dirty_frame = dev->frame_count;
+                            }
+                        }
+                    } else {
+                        dev->shader_fail++;
+                        if (dev->shader_fail <= 10) {
+                            std::fprintf(stderr, "[d3d9_metal] MSL compile failed (%s %u.%u): %s\n",
+                                         is_pixel ? "ps" : "vs", sh->compiled.major_ver, sh->compiled.minor_ver,
+                                         err ? [[err localizedDescription] UTF8String] : "?");
+                        }
                     }
                 }
+            }
+            if (sh_t0) {
+                g_scit_prof_shader_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - sh_t0, std::memory_order_relaxed);
             }
         }
     } else {
@@ -2028,7 +2330,11 @@ static void dev_CreateVertexShader(CpuCtx* ctx) {
 }
 static void dev_SetVertexShader(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
-    dev->cur_vs = (D3D9Shader*)com_get_host_ptr(stack_arg(ctx, 1));
+    D3D9Shader* vs = (D3D9Shader*)com_get_host_ptr(stack_arg(ctx, 1));
+    if (dev->cur_vs != vs) {
+        dev->cur_vs = vs;
+        dev->pso_dirty = true;
+    }
     ret_stdcall(ctx, 2, 0);
 }
 static void dev_GetVertexShader(CpuCtx* ctx) {
@@ -2042,8 +2348,13 @@ static void dev_SetVSConstF(CpuCtx* ctx) {
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
     if (data && start < 256 && cnt > 0) {
         uint32_t n = std::min(cnt, 256u - start);
-        std::memcpy(&dev->vs_const_f[start * 4], MEM_PTR(data), n * 16);
-        dev->enc_vs_f_dirty = true;
+        size_t bytes = (size_t)n * 16u;
+        float* dst = &dev->vs_const_f[start * 4];
+        const void* src = MEM_PTR(data);
+        if (dev->enc_vs_f_dirty || std::memcmp(dst, src, bytes) != 0) {
+            std::memcpy(dst, src, bytes);
+            dev->enc_vs_f_dirty = true;
+        }
     }
     ret_stdcall(ctx, 4, 0);
 }
@@ -2091,7 +2402,11 @@ static void dev_CreatePixelShader(CpuCtx* ctx) {
 }
 static void dev_SetPixelShader(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
-    dev->cur_ps = (D3D9Shader*)com_get_host_ptr(stack_arg(ctx, 1));
+    D3D9Shader* ps = (D3D9Shader*)com_get_host_ptr(stack_arg(ctx, 1));
+    if (dev->cur_ps != ps) {
+        dev->cur_ps = ps;
+        dev->pso_dirty = true;
+    }
     ret_stdcall(ctx, 2, 0);
 }
 static void dev_GetPixelShader(CpuCtx* ctx) {
@@ -2104,8 +2419,14 @@ static void dev_SetPSConstF(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t start = stack_arg(ctx, 1), data = stack_arg(ctx, 2), cnt = stack_arg(ctx, 3);
     if (data && start < 256 && cnt > 0) {
-        std::memcpy(&dev->ps_const_f[start * 4], MEM_PTR(data), std::min(cnt, 256u - start) * 16);
-        dev->enc_ps_f_dirty = true;
+        uint32_t n = std::min(cnt, 256u - start);
+        size_t bytes = (size_t)n * 16u;
+        float* dst = &dev->ps_const_f[start * 4];
+        const void* src = MEM_PTR(data);
+        if (dev->enc_ps_f_dirty || std::memcmp(dst, src, bytes) != 0) {
+            std::memcpy(dst, src, bytes);
+            dev->enc_ps_f_dirty = true;
+        }
     }
     ret_stdcall(ctx, 4, 0);
 }
@@ -2138,9 +2459,11 @@ static void dev_SetStreamSource(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t s = stack_arg(ctx, 1);
     if (s < 8) {
+        uint32_t stride = stack_arg(ctx, 4);
+        if (s == 0 && dev->streams[0].stride != stride) dev->pso_dirty = true;
         dev->streams[s].vb = (D3D9Buffer*)com_get_host_ptr(stack_arg(ctx, 2));
         dev->streams[s].offset = stack_arg(ctx, 3);
-        dev->streams[s].stride = stack_arg(ctx, 4);
+        dev->streams[s].stride = stride;
     }
     ret_stdcall(ctx, 5, 0);
 }
@@ -2391,7 +2714,8 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     dev->bb_height = h;
     dev->vp_w = (float)w;
     dev->vp_h = (float)h;
-    dev->mtl_dev = MTLCreateSystemDefaultDevice();
+    dev->mtl_dev = g_shared_mtl_dev ? g_shared_mtl_dev : MTLCreateSystemDefaultDevice();
+    g_shared_mtl_dev = dev->mtl_dev;
     dev->mtl_queue = [dev->mtl_dev newCommandQueue];
     g_active_d3d9_dev = dev;
     d3d9_init_binary_archive(dev);

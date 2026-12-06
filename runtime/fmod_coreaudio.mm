@@ -13,6 +13,12 @@
 #include <cstdlib>
 #include <thread>
 #include <atomic>
+#include <deque>
+#include <condition_variable>
+#include <time.h>
+
+extern bool g_scit_prof_frames;
+extern std::atomic<uint64_t> g_scit_prof_fmod_ns;
 
 // FMOD flags
 static constexpr uint32_t FMOD_LOOP_OFF          = 0x00000001u;
@@ -175,17 +181,82 @@ static bool try_fast_decode_pcm_wav(const uint8_t* data, size_t size, std::vecto
     return true;
 }
 
-static void decode_audio_async_into_sound(FmodSound* snd, std::vector<uint8_t> raw) {
-    if (!snd || raw.size() < 16) {
+static void decode_audio_async_into_sound(FmodSound* snd, const uint8_t* raw_ptr, size_t raw_size);
+
+struct AudioDecodeJob {
+    FmodSound* snd = nullptr;
+    std::vector<uint8_t> raw;
+    uint32_t guest_va = 0; // if non-zero, owns guest heap buffer freed after decode (zero-copy!)
+    uint32_t guest_sz = 0;
+};
+static std::mutex g_decode_mtx;
+static std::condition_variable g_decode_cv;
+static std::deque<AudioDecodeJob> g_decode_queue;
+static bool g_decode_worker_started = false;
+
+static void start_decode_worker_locked() {
+    if (g_decode_worker_started) return;
+    g_decode_worker_started = true;
+    std::thread([]() {
+        while (true) {
+            AudioDecodeJob job;
+            {
+                std::unique_lock<std::mutex> ul(g_decode_mtx);
+                g_decode_cv.wait(ul, [] { return !g_decode_queue.empty(); });
+                job = std::move(g_decode_queue.front());
+                g_decode_queue.pop_front();
+            }
+            if (job.guest_va) {
+                decode_audio_async_into_sound(job.snd, (const uint8_t*)MEM_PTR(job.guest_va), job.guest_sz);
+                guest_free(job.guest_va);
+            } else {
+                decode_audio_async_into_sound(job.snd, job.raw.data(), job.raw.size());
+            }
+        }
+    }).detach();
+}
+
+static void enqueue_audio_decode(FmodSound* snd, std::vector<uint8_t>&& raw) {
+    std::lock_guard<std::mutex> lk(g_decode_mtx);
+    start_decode_worker_locked();
+    AudioDecodeJob job;
+    job.snd = snd;
+    job.raw = std::move(raw);
+    g_decode_queue.push_back(std::move(job));
+    g_decode_cv.notify_one();
+}
+
+static void enqueue_audio_decode_guest(FmodSound* snd, uint32_t guest_va, uint32_t guest_sz) {
+    std::lock_guard<std::mutex> lk(g_decode_mtx);
+    start_decode_worker_locked();
+    AudioDecodeJob job;
+    job.snd = snd;
+    job.guest_va = guest_va;
+    job.guest_sz = guest_sz;
+    g_decode_queue.push_back(std::move(job));
+    g_decode_cv.notify_one();
+}
+
+static void decode_audio_async_into_sound(FmodSound* snd, const uint8_t* raw_ptr, size_t raw_size) {
+    if (!snd || !raw_ptr || raw_size < 16) {
         std::lock_guard<std::mutex> lk(g_fmod.mtx);
         if (snd) snd->decoding = false;
         return;
     }
-    MemAudioRead mr{raw.data(), raw.size()};
+    // Fast inline PCM WAV decode on background thread (avoids ExtAudioFile overhead for WAV SFX!)
+    std::vector<float> fast_pcm;
+    if (try_fast_decode_pcm_wav(raw_ptr, raw_size, fast_pcm)) {
+        std::lock_guard<std::mutex> lk(g_fmod.mtx);
+        snd->pcm = std::move(fast_pcm);
+        snd->length_samples = (uint32_t)(snd->pcm.size() / 2);
+        snd->decoding = false;
+        return;
+    }
+    MemAudioRead mr{raw_ptr, raw_size};
     AudioFileID afid = nullptr;
     AudioFileTypeID hint = 0;
-    if (std::memcmp(raw.data(), "RIFF", 4) == 0) hint = kAudioFileWAVEType;
-    else if (std::memcmp(raw.data(), "ID3", 3) == 0 || (raw[0] == 0xFF && (raw[1] & 0xE0) == 0xE0)) hint = kAudioFileMP3Type;
+    if (std::memcmp(raw_ptr, "RIFF", 4) == 0) hint = kAudioFileWAVEType;
+    else if (std::memcmp(raw_ptr, "ID3", 3) == 0 || (raw_ptr[0] == 0xFF && (raw_ptr[1] & 0xE0) == 0xE0)) hint = kAudioFileMP3Type;
 
     OSStatus st = AudioFileOpenWithCallbacks(&mr, mem_audio_read_proc, nullptr, mem_audio_size_proc, nullptr, hint, &afid);
     if (st != noErr || !afid) {
@@ -354,8 +425,13 @@ static void fmod_start_coreaudio() {
     std::printf("[fmod_coreaudio] Started native CoreAudio mixer (44100Hz Stereo Float32)\n");
 }
 
-// Helper to load audio bytes using the game's custom FMOD filesystem callbacks or memory/disk
-static bool fmod_load_sound_bytes(CpuCtx* ctx, uint32_t name_or_data, uint32_t mode, uint32_t exinfo, std::vector<uint8_t>& out_bytes, std::string& out_name) {
+// Helper to load audio bytes using the game's custom FMOD filesystem callbacks or memory/disk.
+// When out_guest_va is set, ownership of the guest heap buffer transfers directly to the async decode worker (zero-copy!).
+static bool fmod_load_sound_bytes(CpuCtx* ctx, uint32_t name_or_data, uint32_t mode, uint32_t exinfo,
+                                  std::vector<uint8_t>& out_bytes, uint32_t& out_guest_va, uint32_t& out_guest_sz,
+                                  std::string& out_name) {
+    out_guest_va = 0;
+    out_guest_sz = 0;
     if ((mode & FMOD_OPENMEMORY) || (mode & FMOD_OPENMEMORY_POINT)) {
         uint32_t len = exinfo ? MEM32(exinfo + 4) : 0; // FMOD_CREATESOUNDEXINFO::length at +4
         if (name_or_data && len > 0 && len < (64u << 20)) {
@@ -369,7 +445,6 @@ static bool fmod_load_sound_bytes(CpuCtx* ctx, uint32_t name_or_data, uint32_t m
 
     out_name = guest_read_cstr(name_or_data);
     if (g_fmod.cb_open && g_fmod.cb_read && g_fmod.cb_close) {
-        // Call game's FMOD_FILE_OPEN_CALLBACK(const char* name, unsigned int* filesize, void** handle, void* userdata)
         uint32_t scratch = guest_alloc(64, 16);
         uint32_t sz_va = scratch + 0;
         uint32_t h_va  = scratch + 4;
@@ -379,7 +454,7 @@ static bool fmod_load_sound_bytes(CpuCtx* ctx, uint32_t name_or_data, uint32_t m
         uint32_t fsz = MEM32(sz_va);
         uint32_t fh  = MEM32(h_va);
         if (r == 0 && fh && fsz > 0 && fsz < (64u << 20)) {
-            uint32_t buf_va = guest_alloc(fsz, 16);
+            uint32_t buf_va = guest_alloc(fsz, 16, false);
             if (buf_va) {
                 uint32_t total = 0;
                 while (total < fsz) {
@@ -389,14 +464,18 @@ static bool fmod_load_sound_bytes(CpuCtx* ctx, uint32_t name_or_data, uint32_t m
                     total += got;
                     if (got == 0 || rr != 0) break;
                 }
-                out_bytes.resize(total);
-                if (total) std::memcpy(out_bytes.data(), MEM_PTR(buf_va), total);
-                guest_free(buf_va);
+                if (total > 0) {
+                    // Transfer guest buffer directly to async worker (zero 36.7MB host copy!)
+                    out_guest_va = buf_va;
+                    out_guest_sz = total;
+                } else {
+                    guest_free(buf_va);
+                }
             }
             call_guest_stdcall(ctx, g_fmod.cb_close, {fh, 0});
         }
         guest_free(scratch);
-        if (!out_bytes.empty()) return true;
+        if (out_guest_va) return true;
     }
 
     // Fallback: read from host path
@@ -467,24 +546,21 @@ static void fmod_sys_setFileSystem(CpuCtx* ctx) {
 }
 static void fmod_sys_createSound(CpuCtx* ctx) {
     // (this, name_or_data, mode, exinfo, sound**) = 5 args
+    uint64_t fm_t0 = g_scit_prof_frames ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     uint32_t nd = stack_arg(ctx, 1), mode = stack_arg(ctx, 2), ex = stack_arg(ctx, 3), out_pp = stack_arg(ctx, 4);
     std::vector<uint8_t> raw;
+    uint32_t guest_va = 0, guest_sz = 0;
     std::string nm;
     FmodSound* snd = new FmodSound();
     snd->mode = mode;
     snd->guest_handle = guest_alloc(32, 16);
     bool async_decode = false;
-    if (fmod_load_sound_bytes(ctx, nd, mode, ex, raw, nm)) {
+    if (fmod_load_sound_bytes(ctx, nd, mode, ex, raw, guest_va, guest_sz, nm)) {
         snd->name = nm;
-        if (!(mode & FMOD_CREATESTREAM) && raw.size() <= (256u << 10) && try_fast_decode_pcm_wav(raw.data(), raw.size(), snd->pcm)) {
+        if (!guest_va && !(mode & FMOD_CREATESTREAM) && raw.size() <= (16u << 10) && try_fast_decode_pcm_wav(raw.data(), raw.size(), snd->pcm)) {
             snd->length_samples = (uint32_t)(snd->pcm.size() / 2);
-            static int log_cnt = 0;
-            if (log_cnt++ < 15) {
-                std::printf("[fmod_coreaudio] Decoded sound '%s' (%zu bytes -> %u frames)\n",
-                            nm.c_str(), raw.size(), snd->length_samples);
-            }
         } else {
-            // Decode compressed/MP3/streamed audio asynchronously on a worker thread so boot & gameplay never hitch
+            // Decode all larger WAV/MP3/streamed audio asynchronously on the persistent worker thread (0ms main-thread hitch!)
             snd->decoding = true;
             async_decode = true;
         }
@@ -495,10 +571,14 @@ static void fmod_sys_createSound(CpuCtx* ctx) {
     }
     if (async_decode) {
         if (mode & FMOD_CREATESTREAM) {
-            std::printf("[fmod_coreaudio] Streaming '%s' (%zu bytes) on background thread\n",
-                        snd->name.c_str(), raw.size());
+            std::printf("[fmod_coreaudio] Streaming '%s' (%u bytes) on background thread\n",
+                        snd->name.c_str(), guest_va ? guest_sz : (uint32_t)raw.size());
         }
-        std::thread(decode_audio_async_into_sound, snd, std::move(raw)).detach();
+        if (guest_va) enqueue_audio_decode_guest(snd, guest_va, guest_sz);
+        else enqueue_audio_decode(snd, std::move(raw));
+    }
+    if (fm_t0) {
+        g_scit_prof_fmod_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - fm_t0, std::memory_order_relaxed);
     }
     if (out_pp) MEM32(out_pp) = snd->guest_handle;
     ret_stdcall(ctx, 5, 0);

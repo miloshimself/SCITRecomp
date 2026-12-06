@@ -74,6 +74,8 @@ void thunk_bridge_init() {
 
     g_import_handlers.assign(g_recomp_thunk_count + 1, nullptr);
     g_import_names.resize(g_recomp_thunk_count + 1);
+    g_dyn_handlers.reserve(4096);
+    g_dyn_names.reserve(4096);
     for (uint32_t i = 0; i < g_recomp_thunk_count; i++) {
         const auto& t = g_recomp_thunks[i];
         std::string label = std::string(t.dll_name) + "!" +
@@ -249,34 +251,34 @@ extern "C" void recomp_thunk(CpuCtx* ctx, uint32_t thunk_id) {
 }
 
 extern "C" void recomp_icall(CpuCtx* ctx, uint32_t target_va) {
-    if (target_va == 0) {
+    if (__builtin_expect(target_va == 0, 0)) {
         std::fprintf(stderr, "[FATAL] Indirect call to NULL (esp=0x%08x ret=0x%08x)\n", ctx->esp, MEM32(ctx->esp));
         std::abort();
     }
-    // 1. Dynamic COM/GetProcAddress thunk (0x7F800000+)
-    if (target_va >= kDynThunkBase && target_va < 0x80000000u) {
-        uint32_t idx = (target_va - kDynThunkBase) / 4u;
-        if (idx < g_dyn_handlers.size() && g_dyn_handlers[idx]) {
+    // Fast path 1: Recompiled module function lookup (O(1) flat table)
+    if (target_va < 0x7F000000u) {
+        for (const auto& md : g_mod_dispatch) {
+            if (target_va >= md.base && target_va < md.base + md.size) {
+                RecompFn fn = md.table[target_va - md.base];
+                if (__builtin_expect(fn != nullptr, 1)) {
+                    fn(ctx);
+                    return;
+                }
+                break;
+            }
+        }
+    } else if (target_va >= kDynThunkBase && target_va < 0x80000000u) {
+        // 2. Dynamic COM/GetProcAddress thunk (0x7F800000+)
+        uint32_t idx = (target_va - kDynThunkBase) >> 2;
+        if (__builtin_expect(idx < g_dyn_handlers.size() && g_dyn_handlers[idx] != nullptr, 1)) {
             g_dyn_handlers[idx](ctx);
             return;
         }
-    }
-    // 2. Import thunk VA (0x7F000000 .. 0x7F7FFFFF)
-    if (target_va >= 0x7F000000u && target_va < kDynThunkBase) {
-        uint32_t id = (target_va - 0x7F000000u) / 4u;
+    } else if (target_va < kDynThunkBase) {
+        // 3. Import thunk VA (0x7F000000 .. 0x7F7FFFFF)
+        uint32_t id = (target_va - 0x7F000000u) >> 2;
         recomp_thunk(ctx, id);
         return;
-    }
-    // 3. Recompiled module function lookup (O(1) flat table)
-    for (const auto& md : g_mod_dispatch) {
-        if (target_va >= md.base && target_va < md.base + md.size) {
-            RecompFn fn = md.table[target_va - md.base];
-            if (fn) {
-                fn(ctx);
-                return;
-            }
-            break;
-        }
     }
     std::fprintf(stderr, "[FATAL] Indirect call to unknown address 0x%08X (esp=0x%08x ret=0x%08x eax=0x%08x)\n",
                  target_va, ctx->esp, MEM32(ctx->esp), ctx->eax);

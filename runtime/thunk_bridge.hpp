@@ -11,6 +11,7 @@ void thunk_bridge_init();
 void register_import(const char* dll_lower, const char* func_name, ThunkHandler fn);
 void register_import_ord(const char* dll_lower, uint16_t ordinal, ThunkHandler fn);
 void thunk_bind_all_imports();
+bool thunk_hook_guest_fn(uint32_t va, RecompFn wrapper, RecompFn* out_orig);
 
 // Allocate a dynamic synthetic thunk VA (0x7F800000+) for COM vtable methods or GetProcAddress
 uint32_t alloc_dynamic_thunk(const char* label, ThunkHandler fn);

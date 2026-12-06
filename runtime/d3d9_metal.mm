@@ -30,6 +30,67 @@ extern void win32_pump_sdl_events_force();
 
 bool g_d3d9_device_created = false;
 
+// Virtual UI resolution & scale for crisp 1080p-proportioned HUD/menus on Retina/4K/QHD displays
+// while the 3D scene continues rendering at full native resolution.
+static uint32_t g_ui_bb_w = 1920, g_ui_bb_h = 1080;
+static uint32_t g_ui_w = 1920, g_ui_h = 1080;
+static float    g_ui_scale_x = 1.0f, g_ui_scale_y = 1.0f;
+
+static void d3d9_update_ui_metrics(uint32_t bb_w, uint32_t bb_h) {
+    if (bb_w < 320u || bb_h < 240u) return;
+    g_ui_bb_w = bb_w;
+    g_ui_bb_h = bb_h;
+
+    uint32_t ui_w = bb_w;
+    uint32_t ui_h = bb_h;
+
+    const char* env = std::getenv("SCIT_UI_SCALE");
+    if (env && env[0] != '\0') {
+        float req = (float)std::atof(env);
+        if (req < 0.5f) req = 0.5f;
+        if (req > 4.0f) req = 4.0f;
+        ui_w = (uint32_t)std::lround((double)bb_w / (double)req);
+        ui_h = (uint32_t)std::lround((double)bb_h / (double)req);
+    } else if (bb_h > 1200u) {
+        // Prefer exact 2x integer HiDPI grid when half-res lands comfortably in 900p-1200p
+        // (covers 14" MBP 3024x1964 -> 1512x982, 16" MBP 3456x2234 -> 1728x1117, and 4K 3840x2160 -> 1920x1080).
+        if ((bb_w % 2u) == 0u && (bb_h % 2u) == 0u &&
+            (bb_w / 2u) >= 1280u && (bb_h / 2u) >= 900u && (bb_h / 2u) <= 1200u) {
+            ui_w = bb_w / 2u;
+            ui_h = bb_h / 2u;
+        } else {
+            // Smooth 1080p-height equivalent scaling for QHD (2560x1440), 5K (5120x2880), ultrawides, etc.
+            double s = (double)bb_h / 1080.0;
+            ui_w = (uint32_t)std::lround((double)bb_w / s);
+            ui_h = 1080u;
+        }
+    }
+
+    // Guard minimum safe virtual UI dimensions
+    if (ui_w < 1024u) {
+        double s = (double)bb_w / 1024.0;
+        if (s < 1.0) s = 1.0;
+        ui_w = (uint32_t)std::lround((double)bb_w / s);
+        ui_h = (uint32_t)std::lround((double)bb_h / s);
+    }
+    if (ui_h < 600u) {
+        ui_w = bb_w;
+        ui_h = bb_h;
+    }
+
+    g_ui_w = ui_w;
+    g_ui_h = ui_h;
+    g_ui_scale_x = (float)bb_w / (float)ui_w;
+    g_ui_scale_y = (float)bb_h / (float)ui_h;
+}
+
+void d3d9_get_ui_metrics(uint32_t& out_ui_w, uint32_t& out_ui_h, float& out_sx, float& out_sy) {
+    out_ui_w = g_ui_w;
+    out_ui_h = g_ui_h;
+    out_sx   = g_ui_scale_x;
+    out_sy   = g_ui_scale_y;
+}
+
 // Optional env-gated per-frame spike breakdown counters (zero overhead when SCIT_PROFILE_FRAMES is unset)
 bool g_scit_prof_frames = false;
 std::atomic<uint64_t> g_scit_prof_sleep_ns{0};
@@ -1828,6 +1889,7 @@ static void dev_Reset(CpuCtx* ctx) {
         if (w >= 320 && w <= 7680 && h >= 240 && h <= 4320) {
             bool size_changed = (w != dev->bb_width || h != dev->bb_height);
             dev->bb_width = w; dev->bb_height = h;
+            d3d9_update_ui_metrics(w, h);
             dev->backbuffer->width = w; dev->backbuffer->height = h;
             dev->vp_w = (float)w; dev->vp_h = (float)h;
             win32_ensure_window((int)w, (int)h, nullptr, (windowed == 0u) ? 1 : 0);
@@ -2903,6 +2965,7 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     dev->d3d9_com_va = d3d9_va;
     dev->bb_width = w;
     dev->bb_height = h;
+    d3d9_update_ui_metrics(w, h);
     dev->vp_w = (float)w;
     dev->vp_h = (float)h;
     dev->mtl_dev = g_shared_mtl_dev ? g_shared_mtl_dev : MTLCreateSystemDefaultDevice();
@@ -2994,8 +3057,73 @@ static void d3d9_Direct3DCreate9(CpuCtx* ctx) {
 static void d3d9_PERF_Begin(CpuCtx* ctx) { ret_stdcall(ctx, 2, 0); }
 static void d3d9_PERF_End(CpuCtx* ctx)   { ret_stdcall(ctx, 0, 0); }
 
+static RecompFn g_orig_cinterface_reset  = nullptr;
+static RecompFn g_orig_uidesktop_render  = nullptr;
+static RecompFn g_orig_loading_flush     = nullptr;
+
+// Hook CInterface::OnDeviceReset (0x004127D0, this = CInterface + 0x4C):
+// Sets UIDesktop's layout rectangle to the virtual UI dimensions and applies UIRenderer's built-in
+// scaleX/scaleY before all HUD/menu screens are constructed (both at launch and on Options resolution changes).
+static void hook_cinterface_on_device_reset(CpuCtx* ctx) {
+    if (ctx->ecx >= 0x4Cu) {
+        uint32_t desktop = ctx->ecx - 0x4Cu;
+        MEM16(desktop + 0x0Cu) = 0u;
+        MEM16(desktop + 0x0Eu) = 0u;
+        MEM16(desktop + 0x10u) = (uint16_t)g_ui_w;
+        MEM16(desktop + 0x12u) = (uint16_t)g_ui_h;
+        uint32_t renderer = MEM32(desktop + 0x270u);
+        if (renderer) {
+            MEMF32(renderer + 0x38u) = g_ui_scale_x;
+            MEMF32(renderer + 0x3Cu) = g_ui_scale_y;
+        }
+        std::printf("[d3d9_metal] UI scaling: UIDesktop %ux%u -> %ux%u (scale %.3fx%.3f)\n",
+                    g_ui_w, g_ui_h, g_ui_bb_w, g_ui_bb_h, g_ui_scale_x, g_ui_scale_y);
+    }
+    g_orig_cinterface_reset(ctx);
+}
+
+// Hook UIDesktop::Render (0x00407590): ensure UIRenderer carries the active UI scale each frame.
+static void hook_uidesktop_render(CpuCtx* ctx) {
+    if (ctx->ecx && ((MEM32(ctx->ecx + 0xB8u) >> 9) & 1u) == 0u) {
+        uint32_t desktop = MEM32(ctx->ecx + 0xA4u);
+        uint32_t renderer = desktop ? MEM32(desktop + 0x270u) : 0u;
+        if (renderer) {
+            MEMF32(renderer + 0x38u) = g_ui_scale_x;
+            MEMF32(renderer + 0x3Cu) = g_ui_scale_y;
+        }
+    }
+    g_orig_uidesktop_render(ctx);
+}
+
+// Hook LoadingScreen::Flush (0x00426EE0): loading screen builds quads in raw backbuffer pixels,
+// so temporarily use 1.0x scale during its flush and restore UI scaling right after.
+static void hook_loadingscreen_flush(CpuCtx* ctx) {
+    uint32_t desktop = ctx->ecx ? MEM32(ctx->ecx + 0x2Cu) : 0u;
+    uint32_t renderer = desktop ? MEM32(desktop + 0x270u) : 0u;
+    float prev_sx = g_ui_scale_x, prev_sy = g_ui_scale_y;
+    if (renderer) {
+        prev_sx = MEMF32(renderer + 0x38u);
+        prev_sy = MEMF32(renderer + 0x3Cu);
+        MEMF32(renderer + 0x38u) = 1.0f;
+        MEMF32(renderer + 0x3Cu) = 1.0f;
+    }
+    g_orig_loading_flush(ctx);
+    if (renderer) {
+        MEMF32(renderer + 0x38u) = prev_sx;
+        MEMF32(renderer + 0x3Cu) = prev_sy;
+    }
+}
+
 void register_d3d9_stubs() {
     register_import("d3d9.dll", "Direct3DCreate9",    d3d9_Direct3DCreate9);
     register_import("d3d9.dll", "D3DPERF_BeginEvent", d3d9_PERF_Begin);
     register_import("d3d9.dll", "D3DPERF_EndEvent",   d3d9_PERF_End);
+
+    // Install HiDPI/Retina UI scaling hooks into the guest indirect-call table
+    bool h1 = thunk_hook_guest_fn(0x004127D0u, hook_cinterface_on_device_reset, &g_orig_cinterface_reset);
+    bool h2 = thunk_hook_guest_fn(0x00407590u, hook_uidesktop_render,           &g_orig_uidesktop_render);
+    bool h3 = thunk_hook_guest_fn(0x00426EE0u, hook_loadingscreen_flush,        &g_orig_loading_flush);
+    if (!h1 || !h2 || !h3) {
+        std::fprintf(stderr, "[d3d9_metal] Warning: failed to hook UI scaling entry points (%d/%d/%d)\n", h1, h2, h3);
+    }
 }

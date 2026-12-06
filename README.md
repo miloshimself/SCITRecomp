@@ -94,6 +94,7 @@ make app-standalone    # Self-contained .app with game data bundled inside Conte
 | Variable | Example | Description |
 | --- | --- | --- |
 | `SCIT_RES` | `SCIT_RES=2560x1600` | Override render resolution (defaults to native Retina display pixels, or your saved Options resolution). |
+| `SCIT_UI_SCALE` | `SCIT_UI_SCALE=2.0` | Override 2D HUD/menu scale factor (`0.5`–`4.0`; defaults to automatic `2×` Retina/4K or `1080p`-proportioned scaling). |
 | `SCIT_MAX_FPS` | `SCIT_MAX_FPS=120` | Override target FPS (`0` for uncapped; defaults to your display's native refresh rate). |
 | `SCIT_VSYNC` | `SCIT_VSYNC=0` | Force Metal VSync (`displaySyncEnabled`) off (`0`) or on (`1`). |
 | `SCIT_WINDOWED` | `SCIT_WINDOWED=1` | Force windowed mode at startup even if fullscreen is enabled. |

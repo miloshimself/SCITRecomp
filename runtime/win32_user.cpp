@@ -64,6 +64,7 @@ static uint32_t sdl_to_vk(SDL_Keycode k) {
 
 extern void input_sdl_handle_event(const SDL_Event& ev);
 extern void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h);
+extern void d3d9_get_ui_metrics(uint32_t& out_ui_w, uint32_t& out_ui_h, float& out_sx, float& out_sy);
 extern bool g_d3d9_device_created;
 
 static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
@@ -71,8 +72,13 @@ static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
     if (g_sdl_window) SDL_GetWindowSize(g_sdl_window, &ww, &wh);
     if (ww <= 0) ww = g_win_width;
     if (wh <= 0) wh = g_win_height;
-    gx = (int)((int64_t)sx * g_win_width / ww);
-    gy = (int)((int64_t)sy * g_win_height / wh);
+    uint32_t ui_w = (uint32_t)g_win_width, ui_h = (uint32_t)g_win_height;
+    float scale_x = 1.0f, scale_y = 1.0f;
+    if (g_d3d9_device_created) {
+        d3d9_get_ui_metrics(ui_w, ui_h, scale_x, scale_y);
+    }
+    gx = (int)((int64_t)sx * (int64_t)ui_w / ww);
+    gy = (int)((int64_t)sy * (int64_t)ui_h / wh);
 }
 
 #include <time.h>

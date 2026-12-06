@@ -84,6 +84,19 @@ void thunk_bridge_init() {
     }
 }
 
+bool thunk_hook_guest_fn(uint32_t va, RecompFn wrapper, RecompFn* out_orig) {
+    for (auto& md : g_mod_dispatch) {
+        if (va >= md.base && va < md.base + md.size) {
+            RecompFn prev = md.table[va - md.base];
+            if (!prev) return false;
+            if (out_orig) *out_orig = prev;
+            md.table[va - md.base] = wrapper;
+            return true;
+        }
+    }
+    return false;
+}
+
 void register_import(const char* dll_lower, const char* func_name, ThunkHandler fn) {
     std::string key = lower_s(dll_lower) + "!" + std::string(func_name);
     g_reg_by_name[key] = fn;

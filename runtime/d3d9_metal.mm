@@ -1,4 +1,5 @@
 #import <Metal/Metal.h>
+#import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -34,6 +35,79 @@ std::atomic<uint64_t> g_scit_prof_wait_ns{0};
 std::atomic<uint64_t> g_scit_prof_fmod_ns{0};
 static std::atomic<uint64_t> g_scit_prof_shader_ns{0};
 static std::atomic<uint64_t> g_scit_prof_pso_ns{0};
+
+// Dynamic display refresh-rate detection & FPS/VSync control
+// Auto-matches the Mac display's maximum refresh rate (e.g. 120 Hz on ProMotion, 144 Hz external, 60 Hz standard).
+// Optional env overrides:
+//   SCIT_MAX_FPS=<N>  (e.g. 120, 60, or 0 for uncapped)
+//   SCIT_VSYNC=0|1    (force Metal displaySyncEnabled off/on)
+uint32_t d3d9_get_display_refresh_hz() {
+    static uint32_t s_hz = 0;
+    if (s_hz != 0) return s_hz;
+    uint32_t best = 0;
+    @autoreleasepool {
+        NSScreen* mainScr = [NSScreen mainScreen];
+        if (mainScr) {
+            NSInteger fps = mainScr.maximumFramesPerSecond;
+            if (fps > 0) best = (uint32_t)fps;
+        }
+        if (best == 0) {
+            for (NSScreen* s in [NSScreen screens]) {
+                NSInteger fps = s.maximumFramesPerSecond;
+                if (fps > (NSInteger)best) best = (uint32_t)fps;
+            }
+        }
+        if (best == 0) {
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            if (mode) {
+                double r = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+                if (r >= 30.0) best = (uint32_t)std::lround(r);
+            }
+        }
+    }
+    if (best < 60) best = 60;
+    if (best > 240) best = 240;
+    s_hz = best;
+    return s_hz;
+}
+
+uint32_t d3d9_get_target_fps() {
+    static int s_cached = -1;
+    if (s_cached >= 0) return (uint32_t)s_cached;
+    const char* env = std::getenv("SCIT_MAX_FPS");
+    if (env && env[0] != '\0') {
+        int v = std::atoi(env);
+        if (v <= 0) { s_cached = 0; return 0u; } // uncapped
+        if (v < 30) v = 30;
+        if (v > 360) v = 360;
+        s_cached = v;
+        return (uint32_t)s_cached;
+    }
+    s_cached = (int)d3d9_get_display_refresh_hz();
+    return (uint32_t)s_cached;
+}
+
+uint32_t d3d9_get_config_refresh_hz() {
+    uint32_t target = d3d9_get_target_fps();
+    return (target == 0u) ? 1000u : target;
+}
+
+bool d3d9_want_vsync(uint32_t present_interval) {
+    const char* env = std::getenv("SCIT_VSYNC");
+    if (env && env[0] != '\0') {
+        return (std::atoi(env) != 0);
+    }
+    const char* fps_env = std::getenv("SCIT_MAX_FPS");
+    if (fps_env && fps_env[0] != '\0') {
+        uint32_t target = d3d9_get_target_fps();
+        if (target == 0u || target > d3d9_get_display_refresh_hz()) {
+            return false;
+        }
+    }
+    // D3DPRESENT_INTERVAL_IMMEDIATE == 0x80000000
+    return (present_interval != 0x80000000u);
+}
 
 // Early startup parallel per-shader pre-warm state (started at line 1 of main() before PE/SDL/Audio init!)
 static id<MTLDevice> g_shared_mtl_dev = nil;
@@ -1691,7 +1765,8 @@ static void dev_GetDeviceCaps(CpuCtx* ctx) { fill_caps9(stack_arg(ctx, 1)); ret_
 static void dev_GetDisplayMode(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
     uint32_t m = stack_arg(ctx, 2);
-    if (m) { MEM32(m)=dev->bb_width; MEM32(m+4)=dev->bb_height; MEM32(m+8)=60; MEM32(m+12)=D3DFMT_X8R8G8B8; }
+    uint32_t hz = d3d9_get_config_refresh_hz();
+    if (m) { MEM32(m)=dev->bb_width; MEM32(m+4)=dev->bb_height; MEM32(m+8)=hz; MEM32(m+12)=D3DFMT_X8R8G8B8; }
     ret_stdcall(ctx, 3, 0);
 }
 static void dev_GetNumberOfSwapChains(CpuCtx* ctx) { ret_stdcall(ctx, 1, 1); }
@@ -1702,11 +1777,15 @@ static void dev_Reset(CpuCtx* ctx) {
     dev_end_encoder(dev);
     if (pp) {
         uint32_t w = MEM32(pp + 0), h = MEM32(pp + 4);
+        uint32_t present_interval = MEM32(pp + 52);
         if (w >= 320 && h >= 240) {
             dev->bb_width = w; dev->bb_height = h;
             dev->backbuffer->width = w; dev->backbuffer->height = h;
             dev->vp_w = (float)w; dev->vp_h = (float)h;
-            if (dev->metal_layer) dev->metal_layer.drawableSize = CGSizeMake(w, h);
+            if (dev->metal_layer) {
+                dev->metal_layer.drawableSize = CGSizeMake(w, h);
+                dev->metal_layer.displaySyncEnabled = d3d9_want_vsync(present_interval) ? YES : NO;
+            }
         }
     }
     ret_stdcall(ctx, 2, 0);
@@ -1797,9 +1876,20 @@ static void dev_Present(CpuCtx* ctx) {
         if (flush_bin || flush_msl) {
             d3d9_flush_shader_cache_impl(true);
         }
-        if (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % 60) == 0) {
-            std::printf("[d3d9_metal] Presented frame %llu (api_draws=%llu mtl_draws=%llu shaders=%u/%u tex=%u)\n",
-                        (unsigned long long)dev->frame_count, (unsigned long long)dev->api_draw_calls,
+        static uint64_t s_fps_last_ns = 0;
+        static uint64_t s_fps_last_frame = 0;
+        uint64_t log_stride = (d3d9_get_config_refresh_hz() >= 100u) ? 120u : 60u;
+        if (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % log_stride) == 0) {
+            uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            double fps = 0.0;
+            if (s_fps_last_ns && dev->frame_count > s_fps_last_frame) {
+                double sec = (double)(now_ns - s_fps_last_ns) / 1e9;
+                if (sec > 0.0) fps = (double)(dev->frame_count - s_fps_last_frame) / sec;
+            }
+            s_fps_last_ns = now_ns;
+            s_fps_last_frame = dev->frame_count;
+            std::printf("[d3d9_metal] Presented frame %llu (fps=%.1f api_draws=%llu mtl_draws=%llu shaders=%u/%u tex=%u)\n",
+                        (unsigned long long)dev->frame_count, fps, (unsigned long long)dev->api_draw_calls,
                         (unsigned long long)dev->draw_count, dev->shader_ok, dev->shader_count, dev->tex_count);
         }
         win32_pump_sdl_events_force();
@@ -2643,9 +2733,25 @@ static uint32_t ensure_dev_vtable() {
 
 // --- IDirect3D9 Methods ---
 struct D3D9Mode { uint32_t w, h, hz; };
-static const D3D9Mode kModes[] = {
-    {1920, 1080, 60}, {1600, 900, 60}, {1280, 720, 60}, {1024, 768, 60}, {800, 600, 60}
-};
+static const std::vector<D3D9Mode>& get_adapter_modes() {
+    static std::vector<D3D9Mode> modes;
+    if (!modes.empty()) return modes;
+    static const std::pair<uint32_t, uint32_t> kRes[] = {
+        {1920, 1080}, {1600, 900}, {1280, 720}, {1024, 768}, {800, 600}
+    };
+    std::vector<uint32_t> rates;
+    auto add_rate = [&](uint32_t r) {
+        if (r > 0 && std::find(rates.begin(), rates.end(), r) == rates.end()) rates.push_back(r);
+    };
+    add_rate(d3d9_get_config_refresh_hz());
+    add_rate(d3d9_get_display_refresh_hz());
+    add_rate(120u);
+    add_rate(60u);
+    for (uint32_t r : rates) {
+        for (const auto& [w, h] : kRes) modes.push_back({w, h, r});
+    }
+    return modes;
+}
 
 static void d3d9_GetAdapterCount(CpuCtx* ctx) { ret_stdcall(ctx, 1, 1); }
 static void d3d9_GetAdapterIdentifier(CpuCtx* ctx) {
@@ -2662,14 +2768,15 @@ static void d3d9_GetAdapterIdentifier(CpuCtx* ctx) {
 }
 static void d3d9_GetAdapterModeCount(CpuCtx* ctx) {
     uint32_t fmt = stack_arg(ctx, 2);
-    uint32_t cnt = (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8) ? (uint32_t)std::size(kModes) : 0u;
+    uint32_t cnt = (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8) ? (uint32_t)get_adapter_modes().size() : 0u;
     ret_stdcall(ctx, 3, cnt);
 }
 static void d3d9_EnumAdapterModes(CpuCtx* ctx) {
     uint32_t fmt = stack_arg(ctx, 2), idx = stack_arg(ctx, 3), out = stack_arg(ctx, 4);
-    if (idx < std::size(kModes) && out) {
-        MEM32(out + 0) = kModes[idx].w; MEM32(out + 4) = kModes[idx].h;
-        MEM32(out + 8) = kModes[idx].hz; MEM32(out + 12) = fmt;
+    const auto& modes = get_adapter_modes();
+    if (idx < modes.size() && out) {
+        MEM32(out + 0) = modes[idx].w; MEM32(out + 4) = modes[idx].h;
+        MEM32(out + 8) = modes[idx].hz; MEM32(out + 12) = fmt;
         ret_stdcall(ctx, 5, 0);
     } else {
         ret_stdcall(ctx, 5, 0x8876086Cu);
@@ -2677,7 +2784,8 @@ static void d3d9_EnumAdapterModes(CpuCtx* ctx) {
 }
 static void d3d9_GetAdapterDisplayMode(CpuCtx* ctx) {
     uint32_t out = stack_arg(ctx, 2);
-    if (out) { MEM32(out)=1280; MEM32(out+4)=720; MEM32(out+8)=60; MEM32(out+12)=D3DFMT_X8R8G8B8; }
+    uint32_t hz = d3d9_get_config_refresh_hz();
+    if (out) { MEM32(out)=1920; MEM32(out+4)=1080; MEM32(out+8)=hz; MEM32(out+12)=D3DFMT_X8R8G8B8; }
     ret_stdcall(ctx, 3, 0);
 }
 static void d3d9_CheckDeviceFormat(CpuCtx* ctx) {
@@ -2700,11 +2808,14 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     uint32_t out_pp = stack_arg(ctx, 6);
 
     uint32_t w = 1280, h = 720;
+    uint32_t present_interval = 0u;
     if (pp_va) {
         uint32_t pw = MEM32(pp_va + 0), ph = MEM32(pp_va + 4);
+        present_interval = MEM32(pp_va + 52);
         if (pw >= 320 && pw <= 3840) w = pw;
         if (ph >= 240 && ph <= 2160) h = ph;
     }
+    bool want_vsync = d3d9_want_vsync(present_interval);
 
     win32_ensure_window((int)w, (int)h, "Santa Claus in Trouble HD (Apple Silicon Metal)");
 
@@ -2730,6 +2841,8 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (srgb) { dev->metal_layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
         dev->metal_layer.framebufferOnly = (std::getenv("SCIT_CAPTURE_DIR") == nullptr) ? YES : NO;
+        dev->metal_layer.maximumDrawableCount = 3;
+        dev->metal_layer.displaySyncEnabled = want_vsync ? YES : NO;
         dev->metal_layer.drawableSize = CGSizeMake(w, h);
     }
 
@@ -2759,8 +2872,10 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     dev->com_va = alloc_com_object(ensure_dev_vtable(), dev);
     if (out_pp) MEM32(out_pp) = dev->com_va;
 
-    std::printf("[d3d9_metal] Created Metal D3D9 Device (%ux%u, GPU: %s) -> 0x%08X\n",
-                w, h, dev->mtl_dev ? [[dev->mtl_dev name] UTF8String] : "none", dev->com_va);
+    std::printf("[d3d9_metal] Created Metal D3D9 Device (%ux%u @ %uHz, display=%uHz, vsync=%s, GPU: %s) -> 0x%08X\n",
+                w, h, d3d9_get_config_refresh_hz(), d3d9_get_display_refresh_hz(),
+                want_vsync ? "on" : "off",
+                dev->mtl_dev ? [[dev->mtl_dev name] UTF8String] : "none", dev->com_va);
     ret_stdcall(ctx, 7, 0);
 }
 

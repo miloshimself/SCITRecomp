@@ -26,6 +26,8 @@
 extern bool g_scit_prof_frames;
 extern std::atomic<uint64_t> g_scit_prof_sleep_ns;
 extern std::atomic<uint64_t> g_scit_prof_wait_ns;
+extern uint32_t d3d9_get_config_refresh_hz();
+extern bool d3d9_want_vsync(uint32_t present_interval);
 
 static thread_local uint32_t g_last_error = 0;
 static thread_local uint32_t g_current_tid = 1;
@@ -65,6 +67,7 @@ struct WinMmapFile {
     const uint8_t* ptr = nullptr;
     size_t size = 0;
     std::atomic<uint64_t> pos{0};
+    std::vector<uint8_t> owned_buf;
 };
 
 struct WinHandle {
@@ -451,13 +454,51 @@ static uint32_t open_file_common(const std::string& wpath, uint32_t access, uint
     if ((flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC))) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1024LL << 20)) {
-            void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (p != MAP_FAILED) {
-                WinMmapFile* mf = new WinMmapFile();
-                mf->ptr = (const uint8_t*)p;
-                mf->size = (size_t)st.st_size;
-                mf->pos.store(0, std::memory_order_relaxed);
-                wh.mmap_file = mf;
+            // Dynamically patch config.txt refresh_rate / wait_vsynch in memory to match the Mac display
+            // (or SCIT_MAX_FPS / SCIT_VSYNC) without modifying the original read-only game files.
+            std::string lower_path = hpath;
+            for (char& c : lower_path) c = (char)std::tolower((unsigned char)c);
+            bool is_cfg = (lower_path.size() >= 10 &&
+                           lower_path.compare(lower_path.size() - 10, 10, "config.txt") == 0 &&
+                           (lower_path.size() == 10 || lower_path[lower_path.size() - 11] == '/'));
+            if (is_cfg && st.st_size < 65536) {
+                uint32_t target_hz = d3d9_get_config_refresh_hz();
+                bool want_vsync = d3d9_want_vsync(1u);
+                if (target_hz != 60u || !want_vsync) {
+                    std::string txt((size_t)st.st_size, '\0');
+                    ssize_t r = pread(fd, txt.data(), txt.size(), 0);
+                    if (r > 0) {
+                        txt.resize((size_t)r);
+                        auto replace_token = [&](const std::string& key, const std::string& val) {
+                            size_t pos = txt.find(key);
+                            if (pos != std::string::npos) {
+                                size_t eol = txt.find_first_of("\r\n", pos);
+                                if (eol == std::string::npos) eol = txt.size();
+                                txt.replace(pos, eol - pos, key + val);
+                            }
+                        };
+                        replace_token("refresh_rate ", std::to_string(target_hz));
+                        if (!want_vsync) replace_token("wait_vsynch ", "false");
+                        WinMmapFile* mf = new WinMmapFile();
+                        mf->owned_buf.assign(txt.begin(), txt.end());
+                        mf->ptr = mf->owned_buf.data();
+                        mf->size = mf->owned_buf.size();
+                        mf->pos.store(0, std::memory_order_relaxed);
+                        wh.mmap_file = mf;
+                        std::printf("[kernel32] config.txt override: refresh_rate=%u wait_vsynch=%s\n",
+                                    target_hz, want_vsync ? "true" : "false");
+                    }
+                }
+            }
+            if (!wh.mmap_file) {
+                void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (p != MAP_FAILED) {
+                    WinMmapFile* mf = new WinMmapFile();
+                    mf->ptr = (const uint8_t*)p;
+                    mf->size = (size_t)st.st_size;
+                    mf->pos.store(0, std::memory_order_relaxed);
+                    wh.mmap_file = mf;
+                }
             }
         }
     }
@@ -818,7 +859,9 @@ static void k32_CloseHandle(CpuCtx* ctx) {
     if (it != g_handles.end()) {
         if (it->second.kind == HK_FILE) {
             if (it->second.mmap_file) {
-                munmap((void*)it->second.mmap_file->ptr, it->second.mmap_file->size);
+                if (it->second.mmap_file->owned_buf.empty() && it->second.mmap_file->ptr) {
+                    munmap((void*)it->second.mmap_file->ptr, it->second.mmap_file->size);
+                }
                 delete it->second.mmap_file;
             }
             if (it->second.fd >= 0) close(it->second.fd);

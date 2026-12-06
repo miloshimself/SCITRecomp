@@ -1,5 +1,6 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "mods.hpp"
 #include <SDL.h>
 #include <cstdio>
 #include <cstring>
@@ -77,6 +78,7 @@ static uint8_t sdl_scancode_to_dik(SDL_Scancode sc) {
 void input_sdl_handle_event(const SDL_Event& ev) {
     switch (ev.type) {
         case SDL_KEYDOWN: {
+            if (ev.key.keysym.mod & KMOD_GUI) break; // Ignore macOS Command shortcuts
             uint8_t dik = sdl_scancode_to_dik(ev.key.keysym.scancode);
             if (dik) g_dik_keys[dik] = 0x80u;
             break;
@@ -87,8 +89,10 @@ void input_sdl_handle_event(const SDL_Event& ev) {
             break;
         }
         case SDL_MOUSEMOTION:
-            g_mouse_dx += ev.motion.xrel;
-            g_mouse_dy += ev.motion.yrel;
+            if (mods_on_mouse_motion(ev.motion.xrel, ev.motion.yrel)) {
+                g_mouse_dx += ev.motion.xrel;
+                g_mouse_dy += ev.motion.yrel;
+            }
             break;
         case SDL_MOUSEWHEEL:
             g_mouse_dz += ev.wheel.y * 120;
@@ -143,7 +147,8 @@ static void didev_GetDeviceState(CpuCtx* ctx) {
     } else if (dev->type == DI_DEV_MOUSE && cb >= 16) {
         // DIMOUSESTATE / DIMOUSESTATE2
         MEM32(dst + 0) = (uint32_t)g_mouse_dx;
-        MEM32(dst + 4) = (uint32_t)g_mouse_dy;
+        // In First Person POV cursor-locked mode, vertical look is handled directly by mods.mm
+        MEM32(dst + 4) = mods_is_cursor_locked() ? 0u : (uint32_t)g_mouse_dy;
         MEM32(dst + 8) = (uint32_t)g_mouse_dz;
         g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
         for (int i = 0; i < 4; i++) MEM8(dst + 12 + i) = g_mouse_btns[i];

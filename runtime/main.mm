@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #include "guest_mem.hpp"
 #include "thunk_bridge.hpp"
+#include "mods.hpp"
 #include "recomp_registry.h"
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +123,7 @@ int main(int argc, char** argv) {
         register_d3d9_stubs();
         register_d3dx9_stubs();
         register_fmod_stubs();
+        register_mod_hooks();
         thunk_bind_all_imports();
 
         uint32_t stack_top = 0, teb_va = 0;

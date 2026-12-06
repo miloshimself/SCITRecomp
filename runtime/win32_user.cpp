@@ -1,5 +1,6 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "mods.hpp"
 #include <SDL.h>
 #include <SDL_metal.h>
 #include <cstdio>
@@ -114,6 +115,7 @@ static void win32_pump_sdl_events_impl(bool force) {
                 }
                 break;
             case SDL_MOUSEMOTION: {
+                if (mods_is_cursor_locked()) break;
                 int gx = 0, gy = 0;
                 scale_mouse_to_guest(ev.motion.x, ev.motion.y, gx, gy);
                 uint32_t lp = ((uint32_t)(gy & 0xFFFF) << 16) | (uint32_t)(gx & 0xFFFF);
@@ -135,8 +137,13 @@ static void win32_pump_sdl_events_impl(bool force) {
             }
             case SDL_WINDOWEVENT:
                 if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                    mods_on_focus_changed(true);
                     g_msg_queue.push_back({0x00010001u, 0x001Cu /*WM_ACTIVATEAPP*/, 1, 0});
+                } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+                           ev.window.event == SDL_WINDOWEVENT_MINIMIZED) {
+                    mods_on_focus_changed(false);
                 } else if (ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+                    mods_on_focus_changed(false);
                     g_quit_requested = true;
                     g_msg_queue.push_back({0x00010001u, 0x0010u /*WM_CLOSE*/, 0, 0});
                     g_msg_queue.push_back({0x00010001u, 0x0012u /*WM_QUIT*/, 0, 0});
@@ -200,6 +207,7 @@ void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = 
             return;
         }
         SDL_RaiseWindow(g_sdl_window);
+        mods_install_macos_menu();
         g_sdl_metal_view = SDL_Metal_CreateView(g_sdl_window);
         std::printf("[SDL] Created native Metal window %dx%d (render %dx%d, fullscreen=%s)\n",
                     win_w, win_h, w, h, want_fs ? "on" : "off");
@@ -265,7 +273,9 @@ static void u32_LoadCursorA(CpuCtx* ctx)   { ret_stdcall(ctx, 2, 0x1002u); }
 static void u32_SetCursor(CpuCtx* ctx)     { ret_stdcall(ctx, 1, 0x1002u); }
 static void u32_ShowCursor(CpuCtx* ctx) {
     int show = (int)stack_arg(ctx, 0);
-    if (g_sdl_window) SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
+    if (g_sdl_window && !mods_is_cursor_locked()) {
+        SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
+    }
     ret_stdcall(ctx, 1, show ? 0u : 0xFFFFFFFFu);
 }
 static void u32_ClipCursor(CpuCtx* ctx) { ret_stdcall(ctx, 1, 1); }

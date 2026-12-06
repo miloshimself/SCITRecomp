@@ -515,6 +515,17 @@ static void adv_RegSetValueExA(CpuCtx* ctx) {
     if (data && cb && cb <= 65536) {
         std::string k = reg_full_key(hkey, val_name);
         std::string low_vn = reg_norm(val_name);
+        // Never overwrite persisted resolution/fullscreen in settings.ini when temporary SCIT_RES / SCIT_WINDOWED env overrides are active
+        const char* res_env = std::getenv("SCIT_RES");
+        if (res_env && res_env[0] != '\0' && (low_vn == "resolution_w" || low_vn == "resolution_h")) {
+            ret_stdcall(ctx, 6, 0);
+            return;
+        }
+        const char* win_env = std::getenv("SCIT_WINDOWED");
+        if (win_env && win_env[0] != '\0' && std::atoi(win_env) != 0 && low_vn == "fullscreen") {
+            ret_stdcall(ctx, 6, 0);
+            return;
+        }
         // Only persist display settings if the user explicitly changed them from auto-detected defaults
         // (or if that key was already customized in settings.ini).
         if (type == 4 && cb == 4 && g_reg_store.find(k) == g_reg_store.end()) {

@@ -51,6 +51,8 @@ static constexpr uint32_t FMOD_CHANNELCONTROL_CALLBACK_END = 0u;
 struct FmodSound {
     std::string name;
     std::vector<float> pcm; // interleaved stereo 44100Hz float32
+    uint32_t raw_size = 0;
+    uint32_t raw_hash = 0;
     uint32_t mode = FMOD_LOOP_OFF;
     uint32_t sample_rate = 44100;
     uint32_t length_samples = 0; // estimated from header immediately, finalized when decoded
@@ -143,6 +145,7 @@ struct FmodAudioState {
     uint64_t total_replays = 0;
     uint64_t total_end_cbs = 0;
     uint64_t total_3d_updates = 0;
+    uint64_t total_listener_updates = 0;
 };
 
 static FmodAudioState g_fmod;
@@ -482,19 +485,10 @@ static void compute_3d_spatial(const FmodChannel* ch, float& out_atten, float& o
             out_atten = t * t;
         }
     } else {
-        // Default FMOD inverse rolloff (with smooth fade-out at max_d so distant 3D loops don't leak across the map)
-        if (dist >= max_d) {
-            out_atten = 0.0f;
-        } else {
-            float inv = min_d / (min_d + g_fmod.rolloff_scale * (dist - min_d));
-            // Smoothly taper last 15% before max_d to avoid abrupt cutoff
-            float span = max_d - min_d;
-            if (span > 0.001f) {
-                float u = (dist - min_d) / span;
-                if (u > 0.85f) inv *= (1.0f - u) / 0.15f;
-            }
-            out_atten = std::clamp(inv, 0.0f, 1.0f);
-        }
+        // Default FMOD 5 inverse rolloff: clamps attenuation at max_d (does NOT drop to 0)
+        float eff_dist = std::min(dist, max_d);
+        float inv = min_d / (min_d + g_fmod.rolloff_scale * (eff_dist - min_d));
+        out_atten = std::clamp(inv, 0.0f, 1.0f);
     }
 
     // Stereo panning along listener's right vector (gentle inside min_d so close sounds stay centered)
@@ -601,9 +595,10 @@ static void audio_queue_cb(void* userdata, AudioQueueRef q, AudioQueueBufferRef 
                     }
                     size_t idx = (size_t)ch->play_pos;
                     if (idx >= total) {
+                        bool is_loop = ch->looping || (ch->group && (ch->group->mode & (FMOD_LOOP_NORMAL | FMOD_LOOP_BIDI)) != 0u);
                         if (ch->sound->decoding) {
                             break; // wait for next async-decoded chunk
-                        } else if (ch->looping) {
+                        } else if (is_loop) {
                             ch->play_pos = std::fmod(ch->play_pos, (double)total);
                             idx = (size_t)ch->play_pos;
                         } else {
@@ -873,6 +868,13 @@ static void fmod_studio_setListener(CpuCtx* ctx) {
         if (rlen > 0.0001f) { rx /= rlen; ry /= rlen; rz /= rlen; }
         else { rx = 1.0f; ry = 0.0f; rz = 0.0f; }
         g_fmod.listener_right[0] = rx; g_fmod.listener_right[1] = ry; g_fmod.listener_right[2] = rz;
+        g_fmod.total_listener_updates++;
+        if (g_debug_audio && (g_fmod.total_listener_updates <= 3 || (g_fmod.total_listener_updates % 120) == 0)) {
+            std::printf("[fmod_dbg] setListener #%llu pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f)\n",
+                        (unsigned long long)g_fmod.total_listener_updates,
+                        g_fmod.listener_pos[0], g_fmod.listener_pos[1], g_fmod.listener_pos[2],
+                        fx, fy, fz, ux, uy, uz);
+        }
     }
     ret_stdcall(ctx, 3, 0);
 }
@@ -907,15 +909,22 @@ static void fmod_sys_createSound_impl(CpuCtx* ctx, bool force_stream) {
         snd->name = nm;
         const uint8_t* ptr = guest_va ? (const uint8_t*)MEM_PTR(guest_va) : raw.data();
         size_t sz = guest_va ? (size_t)guest_sz : raw.size();
+        snd->raw_size = (uint32_t)sz;
+        if (g_debug_audio) {
+            uint32_t h = 2166136261u;
+            size_t n = std::min<size_t>(sz, 4096u);
+            for (size_t i = 0; i < n; i++) { h ^= ptr[i]; h *= 16777619u; }
+            snd->raw_hash = h;
+        }
 
         // Always probe exact/estimated sample length upfront (WAV + MP3) so Sound::getLength() is accurate immediately!
         uint32_t probed_len = probe_audio_length_44100(ptr, sz);
         if (probed_len > 0) snd->length_samples = probed_len;
 
-        // Decode standard PCM WAV SFX <= 256 KB inline (~0.05 ms on Apple Silicon) so SFX are ready immediately
-        // with zero silence and zero queue latency; offload huge WAVs (>256 KB) to dedicated SFX worker,
-        // and offload streams/MP3 to dedicated Stream worker so playlist01.mp3 never blocks any SFX!
-        if (!is_stream && sz <= (256u << 10) && try_fast_decode_pcm_wav(ptr, sz, snd->pcm)) {
+        // Decode ALL non-stream uncompressed PCM WAV SFX inline synchronously (~12 ms total for all 246 WAVs on Apple Silicon)
+        // so every SFX (including >256 KB files like fire_01.wav, santa_respawn_01.wav, jumper_idle_01.wav) is immediately ready
+        // with zero async-decode race or startup silence; offload streams/MP3 to dedicated Stream worker.
+        if (!is_stream && try_fast_decode_pcm_wav(ptr, sz, snd->pcm)) {
             snd->decoded_samples = (uint32_t)(snd->pcm.size() / 2);
             snd->length_samples = snd->decoded_samples;
             if (guest_va) { guest_free(guest_va); guest_va = 0; }
@@ -930,9 +939,9 @@ static void fmod_sys_createSound_impl(CpuCtx* ctx, bool force_stream) {
         g_fmod.total_sounds_created++;
     }
     if (g_debug_audio) {
-        std::printf("[fmod_dbg] %s '%s' mode=0x%08X len=%u inline=%s handle=0x%08X\n",
+        std::printf("[fmod_dbg] %s '%s' sz=%u hash=0x%08X mode=0x%08X len=%u inline=%s handle=0x%08X\n",
                     is_stream ? "createStream" : "createSound",
-                    snd->name.c_str(), mode, snd->length_samples,
+                    snd->name.c_str(), snd->raw_size, snd->raw_hash, mode, snd->length_samples,
                     async_decode ? "no(async)" : "yes", snd->guest_handle);
     }
     if (async_decode) {
@@ -1043,6 +1052,9 @@ static void fmod_sys_set3DSettings(CpuCtx* ctx) {
     if (doppler >= 0.0f) g_fmod.doppler_scale = doppler;
     if (dist > 0.0f)     g_fmod.distance_factor = dist;
     if (rolloff > 0.0f)  g_fmod.rolloff_scale = rolloff;
+    if (g_debug_audio) {
+        std::printf("[fmod_dbg] set3DSettings doppler=%.3f dist=%.3f rolloff=%.3f\n", doppler, dist, rolloff);
+    }
     ret_stdcall(ctx, 4, 0);
 }
 
@@ -1065,7 +1077,30 @@ static void fmod_cc_getVolume(CpuCtx* ctx) {
 static void fmod_cc_setPaused(CpuCtx* ctx) {
     uint32_t h = stack_arg(ctx, 0); bool v = stack_arg(ctx, 1) != 0;
     std::lock_guard<std::mutex> lk(g_fmod.mtx);
-    if (auto it = g_fmod.channels.find(h); it != g_fmod.channels.end()) it->second->paused = v;
+    if (auto it = g_fmod.channels.find(h); it != g_fmod.channels.end()) {
+        FmodChannel* ch = it->second;
+        bool was_paused = ch->paused;
+        ch->paused = v;
+        if (g_debug_audio && was_paused && !v) {
+            float atten = 1.0f, pan = ch->pan;
+            compute_3d_spatial(ch, atten, pan);
+            float gvol = ch->group ? ch->group->volume : 1.0f;
+            float mvol = g_fmod.master_group ? g_fmod.master_group->volume : 1.0f;
+            float dx = ch->pos[0] - g_fmod.listener_pos[0];
+            float dy = ch->pos[1] - g_fmod.listener_pos[1];
+            float dz = ch->pos[2] - g_fmod.listener_pos[2];
+            float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
+            std::printf("[fmod_dbg] START ch=0x%08X snd='%s'(sz=%u,h=0x%08X) grp='%s'(gv=%.2f) vol=%.2f 3d=%u hasPos=%u mode=0x%X pos=(%.1f,%.1f,%.1f) dist=%.1f mm=(%.1f,%.1f) atten=%.3f eff=%.3f pan=%.2f freq=%.0f loop=%u\n",
+                        ch->guest_handle,
+                        ch->sound ? ch->sound->name.c_str() : "<null>",
+                        ch->sound ? ch->sound->raw_size : 0u,
+                        ch->sound ? ch->sound->raw_hash : 0u,
+                        ch->group ? ch->group->name.c_str() : "none", gvol,
+                        ch->volume, ch->is_3d ? 1u : 0u, ch->has_3d_pos ? 1u : 0u, ch->mode,
+                        ch->pos[0], ch->pos[1], ch->pos[2], dist, ch->min_dist, ch->max_dist,
+                        atten, ch->volume * gvol * mvol * atten, pan, ch->frequency, ch->looping ? 1u : 0u);
+        }
+    }
     else if (auto gi = g_fmod.groups.find(h); gi != g_fmod.groups.end()) gi->second->paused = v;
     ret_stdcall(ctx, 2, 0);
 }
@@ -1126,15 +1161,18 @@ static void fmod_cc_stop(CpuCtx* ctx) {
             ch->playing = false;
             if (ch->callback_va) ch->pending_end_cb = true;
             else ch->retired = true;
+        } else if (!ch->pending_end_cb) {
+            ch->retired = true;
         }
     } else if (auto gi = g_fmod.groups.find(h); gi != g_fmod.groups.end()) {
         FmodChannelGroup* grp = gi->second;
         grp->delay_start = 0;
         grp->delay_end = 0;
+        bool is_master = (grp == g_fmod.master_group);
         bool stopped_any = false;
         for (auto& ckv : g_fmod.channels) {
             FmodChannel* ch = ckv.second;
-            if (ch && ch->group == grp && ch->playing) {
+            if (ch && (is_master || ch->group == grp) && ch->playing) {
                 ch->playing = false;
                 ch->delay_start = 0;
                 ch->delay_end = 0;
@@ -1366,6 +1404,8 @@ static void fmod_grp_release(CpuCtx* ctx) {
         for (auto& ckv : g_fmod.channels) {
             if (ckv.second && ckv.second->group == grp) {
                 ckv.second->playing = false;
+                ckv.second->pending_end_cb = false;
+                ckv.second->callback_va = 0;
                 ckv.second->group = g_fmod.master_group;
                 ckv.second->retired = true;
             }
@@ -1388,6 +1428,8 @@ static void fmod_snd_release(CpuCtx* ctx) {
         for (auto& ckv : g_fmod.channels) {
             if (ckv.second && ckv.second->sound == snd) {
                 ckv.second->playing = false;
+                ckv.second->pending_end_cb = false;
+                ckv.second->callback_va = 0;
                 ckv.second->sound.reset();
                 ckv.second->retired = true;
             }
@@ -1444,7 +1486,35 @@ static void fmod_ok1(CpuCtx* ctx) { ret_stdcall(ctx, 1, 0); }
 static void fmod_ok2(CpuCtx* ctx) { ret_stdcall(ctx, 2, 0); }
 static void fmod_ok3(CpuCtx* ctx) { ret_stdcall(ctx, 3, 0); }
 
+// Guest bugfix hook for Voice::Stop (0x005276D0):
+// Original game code calls setCallback(NULL) + stop(ch) + clears voice->channel without decrementing
+// SoundResource::active_instances ([soundRes + 0x38]), unlike Voice::~Voice (0x005278D0) and Voice::OnEnd (0x00527440).
+// Every level load / death / respawn calls SoundSetManager::StopAll() -> Voice::Stop(), permanently leaking instance slots
+// until active_instances >= max_instances and sounds (respawn, torches/fires, gears, jumpers, NPCs) stop playing completely!
+static RecompFn g_orig_voice_stop = nullptr;
+static void hook_voice_stop(CpuCtx* ctx) {
+    uint32_t voice_va = ctx->ecx;
+    if (voice_va) {
+        uint32_t ch_va = MEM32(voice_va + 0x40u);
+        if (ch_va) {
+            uint32_t res_va = MEM32(voice_va + 0x3Cu);
+            if (res_va) {
+                uint32_t active = MEM32(res_va + 0x38u);
+                if (active > 0u) {
+                    MEM32(res_va + 0x38u) = active - 1u;
+                    if (g_debug_audio) {
+                        std::printf("[fmod_dbg] Voice::Stop fixed active_instances leak on res=0x%08X (%u -> %u)\n",
+                                    res_va, active, active - 1u);
+                    }
+                }
+            }
+        }
+    }
+    if (g_orig_voice_stop) g_orig_voice_stop(ctx);
+}
+
 void register_fmod_stubs() {
+    thunk_hook_guest_fn(0x005276D0u, hook_voice_stop, &g_orig_voice_stop);
     // fmodstudio.dll (6)
     register_import("fmodstudio.dll", "?create@System@Studio@FMOD@@SG?AW4FMOD_RESULT@@PAPAV123@I@Z", fmod_studio_create);
     register_import("fmodstudio.dll", "?initialize@System@Studio@FMOD@@QAG?AW4FMOD_RESULT@@HIIPAX@Z", fmod_studio_init);

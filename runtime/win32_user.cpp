@@ -5,10 +5,13 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cctype>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <deque>
 #include <mutex>
+#include <vector>
 
 // Shared SDL2 window state (also accessed by d3d9_metal.mm and input_sdl.cpp)
 SDL_Window*    g_sdl_window = nullptr;
@@ -60,6 +63,8 @@ static uint32_t sdl_to_vk(SDL_Keycode k) {
 }
 
 extern void input_sdl_handle_event(const SDL_Event& ev);
+extern void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h);
+extern bool g_d3d9_device_created;
 
 static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
     int ww = g_win_width, wh = g_win_height;
@@ -144,13 +149,22 @@ void win32_pump_sdl_events_force() {
     win32_pump_sdl_events_impl(true);
 }
 
-void win32_ensure_window(int w, int h, const char* title) {
+void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = -1) {
     if (w < 320) w = 1280;
     if (h < 240) h = 720;
     g_win_width = w;
     g_win_height = h;
+    // Allow explicit developer/test override via SCIT_WINDOWED=1
+    const char* win_env = std::getenv("SCIT_WINDOWED");
+    bool force_windowed = (win_env && std::atoi(win_env) != 0);
+    bool want_fs = (!force_windowed && fullscreen_mode == 1);
     int win_w = w, win_h = h;
     if (!g_sdl_window) {
+        // Use native macOS Fullscreen Spaces so macOS Game Mode activates immediately on launch,
+        // and keep the macOS menu bar accessible when moving the cursor to the top of the screen.
+        setenv("SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY", "1", 0);
+        SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1");
+        SDL_SetHint("SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY", "1");
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
             std::fprintf(stderr, "[SDL] SDL_Init failed: %s\n", SDL_GetError());
             return;
@@ -167,33 +181,47 @@ void win32_ensure_window(int w, int h, const char* title) {
                 win_h = (int)(win_h * s);
             }
         }
+        uint32_t flags = SDL_WINDOW_METAL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+        if (want_fs) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
         g_sdl_window = SDL_CreateWindow(
             title ? title : "Santa Claus in Trouble HD (Native Apple Silicon)",
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
             win_w, win_h,
-            SDL_WINDOW_METAL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
+            flags
         );
         if (!g_sdl_window) {
             std::fprintf(stderr, "[SDL] SDL_CreateWindow failed: %s\n", SDL_GetError());
             return;
         }
+        SDL_RaiseWindow(g_sdl_window);
         g_sdl_metal_view = SDL_Metal_CreateView(g_sdl_window);
-        std::printf("[SDL] Created native Metal window %dx%d (render %dx%d)\n", win_w, win_h, w, h);
+        std::printf("[SDL] Created native Metal window %dx%d (render %dx%d, fullscreen=%s)\n",
+                    win_w, win_h, w, h, want_fs ? "on" : "off");
     } else {
-        SDL_Rect usable = {0, 0, 1280, 720};
-        if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 320 && usable.h > 240) {
-            int max_w = (int)(usable.w * 0.92);
-            int max_h = (int)(usable.h * 0.90);
-            if (win_w > max_w || win_h > max_h) {
-                double sx = (double)max_w / win_w;
-                double sy = (double)max_h / win_h;
-                double s = (sx < sy) ? sx : sy;
-                win_w = (int)(win_w * s);
-                win_h = (int)(win_h * s);
+        if (fullscreen_mode >= 0) {
+            bool cur_fs = (SDL_GetWindowFlags(g_sdl_window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
+            if (want_fs != cur_fs) {
+                SDL_SetWindowFullscreen(g_sdl_window, want_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                if (want_fs) SDL_RaiseWindow(g_sdl_window);
             }
         }
-        SDL_SetWindowSize(g_sdl_window, win_w, win_h);
-        SDL_SetWindowPosition(g_sdl_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        uint32_t wflags = SDL_GetWindowFlags(g_sdl_window);
+        if ((wflags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) == 0) {
+            SDL_Rect usable = {0, 0, 1280, 720};
+            if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 320 && usable.h > 240) {
+                int max_w = (int)(usable.w * 0.92);
+                int max_h = (int)(usable.h * 0.90);
+                if (win_w > max_w || win_h > max_h) {
+                    double sx = (double)max_w / win_w;
+                    double sy = (double)max_h / win_h;
+                    double s = (sx < sy) ? sx : sy;
+                    win_w = (int)(win_w * s);
+                    win_h = (int)(win_h * s);
+                }
+            }
+            SDL_SetWindowSize(g_sdl_window, win_w, win_h);
+            SDL_SetWindowPosition(g_sdl_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
     }
 }
 
@@ -208,11 +236,14 @@ static void u32_RegisterClassExA(CpuCtx* ctx) {
 }
 static void u32_CreateWindowExA(CpuCtx* ctx) {
     std::string title = guest_read_cstr(stack_arg(ctx, 2));
+    uint32_t style = stack_arg(ctx, 3);
     int w = (int)stack_arg(ctx, 6);
     int h = (int)stack_arg(ctx, 7);
-    if (w <= 0 || w > 3840) w = 1280;
-    if (h <= 0 || h > 2160) h = 720;
-    win32_ensure_window(w, h, title.empty() ? "Santa Claus in Trouble HD" : title.c_str());
+    if (w <= 0 || w > 7680) w = 1280;
+    if (h <= 0 || h > 4320) h = 720;
+    // The game uses WS_POPUP (0x80000000) for fullscreen and WS_CAPTION|WS_SYSMENU (0x00C80000) for windowed
+    int fs_mode = ((style & 0x80000000u) != 0) ? 1 : 0;
+    win32_ensure_window(w, h, title.empty() ? "Santa Claus in Trouble HD" : title.c_str(), fs_mode);
     ret_stdcall(ctx, 12, 0x00010001u);
 }
 static void u32_DestroyWindow(CpuCtx* ctx) {
@@ -241,8 +272,10 @@ static void u32_GetWindowLongA(CpuCtx* ctx) {
 }
 static void u32_GetSystemMetrics(CpuCtx* ctx) {
     int idx = (int)stack_arg(ctx, 0);
-    if (idx == 0) { ret_stdcall(ctx, 1, 1280); return; } // SM_CXSCREEN
-    if (idx == 1) { ret_stdcall(ctx, 1, 720);  return; } // SM_CYSCREEN
+    uint32_t tw = 1920, th = 1080;
+    d3d9_get_target_resolution(tw, th);
+    if (idx == 0) { ret_stdcall(ctx, 1, tw); return; } // SM_CXSCREEN
+    if (idx == 1) { ret_stdcall(ctx, 1, th); return; } // SM_CYSCREEN
     ret_stdcall(ctx, 1, 0);
 }
 static void u32_GetClientRect(CpuCtx* ctx) {
@@ -320,41 +353,198 @@ static void u32_DefWindowProcA(CpuCtx* ctx) { ret_stdcall(ctx, 4, 0); }
 static void gdi_CreateSolidBrush(CpuCtx* ctx) { ret_stdcall(ctx, 1, 0x2001u); }
 static void gdi_DeleteObject(CpuCtx* ctx)     { ret_stdcall(ctx, 1, 1); }
 
-// --- ADVAPI32 / SHELL32 / USERENV / OLE32 ---
-static std::unordered_map<std::string, std::vector<uint8_t>> g_reg_store;
+// --- ADVAPI32 / SHELL32 / USERENV / OLE32 (Persistent Registry for Options) ---
+struct RegEntry {
+    uint32_t type = 4; // REG_DWORD
+    std::vector<uint8_t> data;
+};
+static std::unordered_map<std::string, RegEntry> g_reg_store;
+static std::unordered_map<uint32_t, std::string> g_reg_handles;
+static uint32_t g_next_reg_handle = 0x3010u;
+static bool g_reg_loaded = false;
+
+static std::string reg_norm(std::string s) {
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        else c = (char)std::tolower((unsigned char)c);
+    }
+    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+static std::string reg_full_key(uint32_t hkey, const std::string& val_name) {
+    std::string sub;
+    auto it = g_reg_handles.find(hkey);
+    if (it != g_reg_handles.end()) sub = it->second;
+    std::string vn = reg_norm(val_name);
+    return sub.empty() ? vn : (sub + "/" + vn);
+}
+
+static std::string reg_store_path() {
+    if (g_save_dir.empty()) return {};
+    return g_save_dir + "/settings.ini";
+}
+
+static void reg_ensure_loaded() {
+    if (g_reg_loaded) return;
+    g_reg_loaded = true;
+    std::string path = reg_store_path();
+    if (path.empty()) return;
+    std::ifstream f(path);
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        while (!key.empty() && std::isspace((unsigned char)key.back())) key.pop_back();
+        while (!val.empty() && std::isspace((unsigned char)val.front())) val.erase(val.begin());
+        while (!val.empty() && std::isspace((unsigned char)val.back())) val.pop_back();
+        if (key.empty() || val.empty()) continue;
+        RegEntry e;
+        if (val.rfind("dword:", 0) == 0) {
+            e.type = 4;
+            uint32_t dw = (uint32_t)std::strtoul(val.c_str() + 6, nullptr, 10);
+            e.data.resize(4);
+            std::memcpy(e.data.data(), &dw, 4);
+            g_reg_store[key] = std::move(e);
+        } else if (val.rfind("raw:", 0) == 0) {
+            size_t c2 = val.find(':', 4);
+            if (c2 != std::string::npos) {
+                e.type = (uint32_t)std::strtoul(val.c_str() + 4, nullptr, 10);
+                std::string hex = val.substr(c2 + 1);
+                for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+                    char buf[3] = {hex[i], hex[i + 1], 0};
+                    e.data.push_back((uint8_t)std::strtoul(buf, nullptr, 16));
+                }
+                g_reg_store[key] = std::move(e);
+            }
+        }
+    }
+    if (!g_reg_store.empty()) {
+        std::printf("[advapi32] Loaded %zu persisted settings from %s\n", g_reg_store.size(), path.c_str());
+    }
+}
+
+static void reg_save_to_disk() {
+    std::string path = reg_store_path();
+    if (path.empty()) return;
+    std::string tmp = path + ".tmp";
+    std::ofstream f(tmp, std::ios::trunc);
+    if (!f) return;
+    f << "# Santa Claus in Trouble HD persisted settings\n";
+    for (const auto& [k, e] : g_reg_store) {
+        if (e.type == 4 && e.data.size() == 4) {
+            uint32_t dw = 0;
+            std::memcpy(&dw, e.data.data(), 4);
+            f << k << " = dword:" << dw << "\n";
+        } else {
+            f << k << " = raw:" << e.type << ":";
+            static const char kHex[] = "0123456789abcdef";
+            for (uint8_t b : e.data) {
+                f << kHex[b >> 4] << kHex[b & 0xF];
+            }
+            f << "\n";
+        }
+    }
+    f.close();
+    std::rename(tmp.c_str(), path.c_str());
+}
+
 static void adv_OpenProcessToken(CpuCtx* ctx) {
     uint32_t out = stack_arg(ctx, 2);
     if (out) MEM32(out) = 0x3001u;
     ret_stdcall(ctx, 3, 1);
 }
 static void adv_RegCreateKeyExA(CpuCtx* ctx) {
+    reg_ensure_loaded();
+    std::string subkey = reg_norm(guest_read_cstr(stack_arg(ctx, 1)));
     uint32_t out = stack_arg(ctx, 7);
-    if (out) MEM32(out) = 0x3010u;
+    uint32_t h = g_next_reg_handle++;
+    g_reg_handles[h] = subkey;
+    if (out) MEM32(out) = h;
     ret_stdcall(ctx, 9, 0); // ERROR_SUCCESS
 }
 static void adv_RegQueryValueExA(CpuCtx* ctx) {
-    std::string k = guest_read_cstr(stack_arg(ctx, 1));
+    reg_ensure_loaded();
+    uint32_t hkey = stack_arg(ctx, 0);
+    std::string val_name = guest_read_cstr(stack_arg(ctx, 1));
+    uint32_t type_ptr = stack_arg(ctx, 3);
     uint32_t data = stack_arg(ctx, 4), cb = stack_arg(ctx, 5);
+    std::string low_vn = reg_norm(val_name);
+    // If the user explicitly passed SCIT_RES=WxH, let it override persisted resolution_w/h
+    const char* res_env = std::getenv("SCIT_RES");
+    if (res_env && res_env[0] != '\0' && (low_vn == "resolution_w" || low_vn == "resolution_h")) {
+        ret_stdcall(ctx, 6, 2); // ERROR_FILE_NOT_FOUND -> falls back to SCIT_RES in config.txt
+        return;
+    }
+    std::string k = reg_full_key(hkey, val_name);
     auto it = g_reg_store.find(k);
     if (it == g_reg_store.end()) { ret_stdcall(ctx, 6, 2); return; } // ERROR_FILE_NOT_FOUND
+    if (type_ptr) MEM32(type_ptr) = it->second.type;
     if (cb) {
         uint32_t cap = MEM32(cb);
-        MEM32(cb) = (uint32_t)it->second.size();
-        if (data && cap >= it->second.size()) std::memcpy(MEM_PTR(data), it->second.data(), it->second.size());
+        MEM32(cb) = (uint32_t)it->second.data.size();
+        if (data && cap >= it->second.data.size()) {
+            std::memcpy(MEM_PTR(data), it->second.data.data(), it->second.data.size());
+        }
     }
     ret_stdcall(ctx, 6, 0);
 }
 static void adv_RegSetValueExA(CpuCtx* ctx) {
-    std::string k = guest_read_cstr(stack_arg(ctx, 1));
+    reg_ensure_loaded();
+    uint32_t hkey = stack_arg(ctx, 0);
+    std::string val_name = guest_read_cstr(stack_arg(ctx, 1));
+    uint32_t type = stack_arg(ctx, 3);
     uint32_t data = stack_arg(ctx, 4), cb = stack_arg(ctx, 5);
-    if (data && cb) {
-        std::vector<uint8_t> v(cb);
-        std::memcpy(v.data(), MEM_PTR(data), cb);
-        g_reg_store[k] = std::move(v);
+    // Ignore pre-device startup writes (the game writes display/fullscreen=0 before CreateDevice
+    // as a Windows crash-recovery guard, which would otherwise overwrite fullscreen on non-menu exits).
+    if (!g_d3d9_device_created) {
+        ret_stdcall(ctx, 6, 0);
+        return;
+    }
+    if (data && cb && cb <= 65536) {
+        std::string k = reg_full_key(hkey, val_name);
+        std::string low_vn = reg_norm(val_name);
+        // Only persist display settings if the user explicitly changed them from auto-detected defaults
+        // (or if that key was already customized in settings.ini).
+        if (type == 4 && cb == 4 && g_reg_store.find(k) == g_reg_store.end()) {
+            uint32_t dw = 0;
+            std::memcpy(&dw, MEM_PTR(data), 4);
+            uint32_t def_w = 1920, def_h = 1080;
+            d3d9_get_target_resolution(def_w, def_h);
+            bool matches_default =
+                (low_vn == "fullscreen" && dw == 1u) ||
+                (low_vn == "vsynch" && dw == 1u) ||
+                (low_vn == "resolution_w" && dw == def_w) ||
+                (low_vn == "resolution_h" && dw == def_h);
+            if (matches_default) {
+                ret_stdcall(ctx, 6, 0);
+                return;
+            }
+        }
+        RegEntry e;
+        e.type = type;
+        e.data.resize(cb);
+        std::memcpy(e.data.data(), MEM_PTR(data), cb);
+        if (type == 4 && cb == 4) {
+            uint32_t dw = 0;
+            std::memcpy(&dw, e.data.data(), 4);
+            std::printf("[advapi32] RegSetValueExA(%s) = %u\n", k.c_str(), dw);
+        }
+        g_reg_store[k] = std::move(e);
+        reg_save_to_disk();
     }
     ret_stdcall(ctx, 6, 0);
 }
-static void adv_RegCloseKey(CpuCtx* ctx) { ret_stdcall(ctx, 1, 0); }
+static void adv_RegCloseKey(CpuCtx* ctx) {
+    uint32_t hkey = stack_arg(ctx, 0);
+    g_reg_handles.erase(hkey);
+    ret_stdcall(ctx, 1, 0);
+}
 
 static void sh32_SHGetSpecialFolderPathA(CpuCtx* ctx) {
     uint32_t buf = stack_arg(ctx, 1);

@@ -26,6 +26,7 @@
 extern bool g_scit_prof_frames;
 extern std::atomic<uint64_t> g_scit_prof_sleep_ns;
 extern std::atomic<uint64_t> g_scit_prof_wait_ns;
+extern void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h);
 extern uint32_t d3d9_get_config_refresh_hz();
 extern bool d3d9_want_vsync(uint32_t present_interval);
 
@@ -462,9 +463,11 @@ static uint32_t open_file_common(const std::string& wpath, uint32_t access, uint
                            lower_path.compare(lower_path.size() - 10, 10, "config.txt") == 0 &&
                            (lower_path.size() == 10 || lower_path[lower_path.size() - 11] == '/'));
             if (is_cfg && st.st_size < 65536) {
+                uint32_t target_w = 1920, target_h = 1080;
+                d3d9_get_target_resolution(target_w, target_h);
                 uint32_t target_hz = d3d9_get_config_refresh_hz();
                 bool want_vsync = d3d9_want_vsync(1u);
-                if (target_hz != 60u || !want_vsync) {
+                if (target_w != 1920u || target_h != 1080u || target_hz != 60u || !want_vsync) {
                     std::string txt((size_t)st.st_size, '\0');
                     ssize_t r = pread(fd, txt.data(), txt.size(), 0);
                     if (r > 0) {
@@ -477,6 +480,7 @@ static uint32_t open_file_common(const std::string& wpath, uint32_t access, uint
                                 txt.replace(pos, eol - pos, key + val);
                             }
                         };
+                        replace_token("resolution ", std::to_string(target_w) + " " + std::to_string(target_h));
                         replace_token("refresh_rate ", std::to_string(target_hz));
                         if (!want_vsync) replace_token("wait_vsynch ", "false");
                         WinMmapFile* mf = new WinMmapFile();
@@ -485,8 +489,8 @@ static uint32_t open_file_common(const std::string& wpath, uint32_t access, uint
                         mf->size = mf->owned_buf.size();
                         mf->pos.store(0, std::memory_order_relaxed);
                         wh.mmap_file = mf;
-                        std::printf("[kernel32] config.txt override: refresh_rate=%u wait_vsynch=%s\n",
-                                    target_hz, want_vsync ? "true" : "false");
+                        std::printf("[kernel32] config.txt override: resolution=%ux%u refresh_rate=%u wait_vsynch=%s\n",
+                                    target_w, target_h, target_hz, want_vsync ? "true" : "false");
                     }
                 }
             }

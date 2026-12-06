@@ -95,6 +95,10 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <string>13.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
+    <key>LSSupportsGameMode</key>
+    <true/>
+    <key>GCSupportsGameMode</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

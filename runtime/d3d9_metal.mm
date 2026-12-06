@@ -24,9 +24,11 @@ extern SDL_Window*   g_sdl_window;
 extern SDL_MetalView g_sdl_metal_view;
 extern int           g_win_width;
 extern int           g_win_height;
-extern void win32_ensure_window(int w, int h, const char* title);
+extern void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = -1);
 extern void win32_pump_sdl_events();
 extern void win32_pump_sdl_events_force();
+
+bool g_d3d9_device_created = false;
 
 // Optional env-gated per-frame spike breakdown counters (zero overhead when SCIT_PROFILE_FRAMES is unset)
 bool g_scit_prof_frames = false;
@@ -36,11 +38,55 @@ std::atomic<uint64_t> g_scit_prof_fmod_ns{0};
 static std::atomic<uint64_t> g_scit_prof_shader_ns{0};
 static std::atomic<uint64_t> g_scit_prof_pso_ns{0};
 
-// Dynamic display refresh-rate detection & FPS/VSync control
-// Auto-matches the Mac display's maximum refresh rate (e.g. 120 Hz on ProMotion, 144 Hz external, 60 Hz standard).
+// Dynamic display resolution, refresh-rate detection & FPS/VSync control
+// Auto-matches the Mac display's native Retina backing pixel resolution and maximum refresh rate
+// (e.g. 3456x2234 @ 120 Hz on 16" ProMotion MacBook Pro, 3024x1964 @ 120 Hz on 14", 1920x1080 @ 60 Hz standard).
 // Optional env overrides:
+//   SCIT_RES=WxH      (e.g. 3456x2234, 3840x2160, 1920x1080)
 //   SCIT_MAX_FPS=<N>  (e.g. 120, 60, or 0 for uncapped)
 //   SCIT_VSYNC=0|1    (force Metal displaySyncEnabled off/on)
+void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h) {
+    static uint32_t s_w = 0, s_h = 0;
+    if (s_w != 0 && s_h != 0) {
+        out_w = s_w; out_h = s_h;
+        return;
+    }
+    uint32_t w = 0, h = 0;
+    const char* env = std::getenv("SCIT_RES");
+    if (env && env[0] != '\0') {
+        unsigned pw = 0, ph = 0;
+        if (std::sscanf(env, "%ux%u", &pw, &ph) == 2 || std::sscanf(env, "%uX%u", &pw, &ph) == 2) {
+            if (pw >= 640 && pw <= 7680 && ph >= 480 && ph <= 4320) {
+                w = pw; h = ph;
+            }
+        }
+    }
+    if (w == 0 || h == 0) {
+        @autoreleasepool {
+            NSScreen* scr = [NSScreen mainScreen];
+            if (!scr) {
+                NSArray<NSScreen*>* screens = [NSScreen screens];
+                if (screens.count > 0) scr = screens[0];
+            }
+            if (scr) {
+                NSRect f = scr.frame;
+                CGFloat scale = scr.backingScaleFactor;
+                if (scale < 1.0) scale = 1.0;
+                uint32_t nw = (uint32_t)std::lround(f.size.width * scale);
+                uint32_t nh = (uint32_t)std::lround(f.size.height * scale);
+                nw &= ~1u;
+                nh &= ~1u;
+                if (nw >= 640 && nw <= 7680 && nh >= 480 && nh <= 4320) {
+                    w = nw; h = nh;
+                }
+            }
+        }
+    }
+    if (w == 0 || h == 0) { w = 1920; h = 1080; }
+    s_w = w; s_h = h;
+    out_w = s_w; out_h = s_h;
+}
+
 uint32_t d3d9_get_display_refresh_hz() {
     static uint32_t s_hz = 0;
     if (s_hz != 0) return s_hz;
@@ -1777,15 +1823,30 @@ static void dev_Reset(CpuCtx* ctx) {
     dev_end_encoder(dev);
     if (pp) {
         uint32_t w = MEM32(pp + 0), h = MEM32(pp + 4);
+        uint32_t windowed = MEM32(pp + 32);
         uint32_t present_interval = MEM32(pp + 52);
-        if (w >= 320 && h >= 240) {
+        if (w >= 320 && w <= 7680 && h >= 240 && h <= 4320) {
+            bool size_changed = (w != dev->bb_width || h != dev->bb_height);
             dev->bb_width = w; dev->bb_height = h;
             dev->backbuffer->width = w; dev->backbuffer->height = h;
             dev->vp_w = (float)w; dev->vp_h = (float)h;
+            win32_ensure_window((int)w, (int)h, nullptr, (windowed == 0u) ? 1 : 0);
+            (void)size_changed;
+            if (dev->default_ds && (dev->default_ds->width != w || dev->default_ds->height != h)) {
+                MTLTextureDescriptor* dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:w height:h mipmapped:NO];
+                dsd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                dsd.storageMode = MTLStorageModePrivate;
+                dev->default_ds->mtl_tex = [dev->mtl_dev newTextureWithDescriptor:dsd];
+                dev->default_ds->width = w;
+                dev->default_ds->height = h;
+            }
+            bool want_vsync = d3d9_want_vsync(present_interval);
             if (dev->metal_layer) {
                 dev->metal_layer.drawableSize = CGSizeMake(w, h);
-                dev->metal_layer.displaySyncEnabled = d3d9_want_vsync(present_interval) ? YES : NO;
+                dev->metal_layer.displaySyncEnabled = want_vsync ? YES : NO;
             }
+            std::printf("[d3d9_metal] Device Reset (%ux%u, fullscreen=%s, vsync=%s)\n",
+                        w, h, (windowed == 0u) ? "on" : "off", want_vsync ? "on" : "off");
         }
     }
     ret_stdcall(ctx, 2, 0);
@@ -2736,9 +2797,21 @@ struct D3D9Mode { uint32_t w, h, hz; };
 static const std::vector<D3D9Mode>& get_adapter_modes() {
     static std::vector<D3D9Mode> modes;
     if (!modes.empty()) return modes;
-    static const std::pair<uint32_t, uint32_t> kRes[] = {
-        {1920, 1080}, {1600, 900}, {1280, 720}, {1024, 768}, {800, 600}
+    std::vector<std::pair<uint32_t, uint32_t>> res_list;
+    auto add_res = [&](uint32_t w, uint32_t h) {
+        for (const auto& p : res_list) {
+            if (p.first == w && p.second == h) return;
+        }
+        res_list.push_back({w, h});
     };
+    uint32_t tw = 1920, th = 1080;
+    d3d9_get_target_resolution(tw, th);
+    add_res(tw, th);
+    static const std::pair<uint32_t, uint32_t> kStdRes[] = {
+        {3840, 2160}, {3456, 2234}, {3024, 1964}, {2560, 1600}, {2560, 1440},
+        {1920, 1200}, {1920, 1080}, {1600, 900}, {1280, 720}, {1024, 768}, {800, 600}
+    };
+    for (const auto& [w, h] : kStdRes) add_res(w, h);
     std::vector<uint32_t> rates;
     auto add_rate = [&](uint32_t r) {
         if (r > 0 && std::find(rates.begin(), rates.end(), r) == rates.end()) rates.push_back(r);
@@ -2748,7 +2821,7 @@ static const std::vector<D3D9Mode>& get_adapter_modes() {
     add_rate(120u);
     add_rate(60u);
     for (uint32_t r : rates) {
-        for (const auto& [w, h] : kRes) modes.push_back({w, h, r});
+        for (const auto& [w, h] : res_list) modes.push_back({w, h, r});
     }
     return modes;
 }
@@ -2784,8 +2857,10 @@ static void d3d9_EnumAdapterModes(CpuCtx* ctx) {
 }
 static void d3d9_GetAdapterDisplayMode(CpuCtx* ctx) {
     uint32_t out = stack_arg(ctx, 2);
+    uint32_t tw = 1920, th = 1080;
+    d3d9_get_target_resolution(tw, th);
     uint32_t hz = d3d9_get_config_refresh_hz();
-    if (out) { MEM32(out)=1920; MEM32(out+4)=1080; MEM32(out+8)=hz; MEM32(out+12)=D3DFMT_X8R8G8B8; }
+    if (out) { MEM32(out)=tw; MEM32(out+4)=th; MEM32(out+8)=hz; MEM32(out+12)=D3DFMT_X8R8G8B8; }
     ret_stdcall(ctx, 3, 0);
 }
 static void d3d9_CheckDeviceFormat(CpuCtx* ctx) {
@@ -2808,16 +2883,21 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     uint32_t out_pp = stack_arg(ctx, 6);
 
     uint32_t w = 1280, h = 720;
+    uint32_t windowed = 1u;
     uint32_t present_interval = 0u;
     if (pp_va) {
         uint32_t pw = MEM32(pp_va + 0), ph = MEM32(pp_va + 4);
+        windowed = MEM32(pp_va + 32);
         present_interval = MEM32(pp_va + 52);
-        if (pw >= 320 && pw <= 3840) w = pw;
-        if (ph >= 240 && ph <= 2160) h = ph;
+        if (pw >= 320 && pw <= 7680) w = pw;
+        if (ph >= 240 && ph <= 4320) h = ph;
     }
     bool want_vsync = d3d9_want_vsync(present_interval);
 
-    win32_ensure_window((int)w, (int)h, "Santa Claus in Trouble HD (Apple Silicon Metal)");
+    win32_ensure_window((int)w, (int)h, "Santa Claus in Trouble HD (Apple Silicon Metal)", (windowed == 0u) ? 1 : 0);
+    if (windowed == 0u) {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 
     D3D9Device* dev = new D3D9Device();
     dev->d3d9_com_va = d3d9_va;
@@ -2843,6 +2923,9 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
         dev->metal_layer.framebufferOnly = (std::getenv("SCIT_CAPTURE_DIR") == nullptr) ? YES : NO;
         dev->metal_layer.maximumDrawableCount = 3;
         dev->metal_layer.displaySyncEnabled = want_vsync ? YES : NO;
+        if ([NSScreen mainScreen]) {
+            dev->metal_layer.contentsScale = [NSScreen mainScreen].backingScaleFactor;
+        }
         dev->metal_layer.drawableSize = CGSizeMake(w, h);
     }
 
@@ -2871,9 +2954,11 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
 
     dev->com_va = alloc_com_object(ensure_dev_vtable(), dev);
     if (out_pp) MEM32(out_pp) = dev->com_va;
+    g_d3d9_device_created = true;
 
-    std::printf("[d3d9_metal] Created Metal D3D9 Device (%ux%u @ %uHz, display=%uHz, vsync=%s, GPU: %s) -> 0x%08X\n",
+    std::printf("[d3d9_metal] Created Metal D3D9 Device (%ux%u @ %uHz, display=%uHz, fullscreen=%s, vsync=%s, GPU: %s) -> 0x%08X\n",
                 w, h, d3d9_get_config_refresh_hz(), d3d9_get_display_refresh_hz(),
+                (windowed == 0u) ? "on" : "off",
                 want_vsync ? "on" : "off",
                 dev->mtl_dev ? [[dev->mtl_dev name] UTF8String] : "none", dev->com_va);
     ret_stdcall(ctx, 7, 0);

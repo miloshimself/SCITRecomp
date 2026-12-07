@@ -1,6 +1,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "ios_platform.hpp"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -20,6 +21,7 @@
 
 extern bool g_scit_prof_frames;
 extern std::atomic<uint64_t> g_scit_prof_fmod_ns;
+extern void win32_flush_guest_settings_to_ini();
 
 // Optional audio diagnostics (zero overhead when SCIT_DEBUG_AUDIO is unset)
 static bool g_debug_audio = false;
@@ -630,6 +632,10 @@ static void fmod_start_coreaudio() {
     const char* dbg = std::getenv("SCIT_DEBUG_AUDIO");
     g_debug_audio = (dbg && dbg[0] != '\0' && std::atoi(dbg) != 0);
 
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    ios_configure_audio_session();
+#endif
+
     AudioStreamBasicDescription fmt = {};
     fmt.mSampleRate = 44100.0;
     fmt.mFormatID = kAudioFormatLinearPCM;
@@ -654,6 +660,22 @@ static void fmod_start_coreaudio() {
     AudioQueueStart(g_fmod.queue, nullptr);
     std::printf("[fmod_coreaudio] Started native CoreAudio mixer (44100Hz Stereo Float32)\n");
 }
+
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+static std::atomic<bool> g_fmod_ios_paused{false};
+
+void fmod_ios_set_paused(bool paused) {
+    bool prev = g_fmod_ios_paused.exchange(paused, std::memory_order_acq_rel);
+    if (prev == paused) return;
+    if (!g_fmod.queue) return;
+    if (paused) {
+        AudioQueuePause(g_fmod.queue);
+    } else {
+        ios_configure_audio_session();
+        AudioQueueStart(g_fmod.queue, nullptr);
+    }
+}
+#endif
 
 // Helper to load audio bytes using the game's custom FMOD filesystem callbacks or memory/disk.
 // When out_guest_va is set, ownership of the guest heap buffer transfers directly (zero-copy!).
@@ -1061,9 +1083,24 @@ static void fmod_sys_set3DSettings(CpuCtx* ctx) {
 // --- ChannelControl methods (work identically on both Channel and ChannelGroup!) ---
 static void fmod_cc_setVolume(CpuCtx* ctx) {
     uint32_t h = stack_arg(ctx, 0); float v = stack_arg_f32(ctx, 1);
-    std::lock_guard<std::mutex> lk(g_fmod.mtx);
-    if (auto it = g_fmod.channels.find(h); it != g_fmod.channels.end()) it->second->volume = v;
-    else if (auto gi = g_fmod.groups.find(h); gi != g_fmod.groups.end()) gi->second->volume = v;
+    bool is_group = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fmod.mtx);
+        if (auto it = g_fmod.channels.find(h); it != g_fmod.channels.end()) {
+            it->second->volume = v;
+        } else if (auto gi = g_fmod.groups.find(h); gi != g_fmod.groups.end()) {
+            if (std::fabs(gi->second->volume - v) > 1e-4f) is_group = true;
+            gi->second->volume = v;
+        }
+    }
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    // Persist audio group slider changes immediately on iOS (since apps are typically swiped closed)
+    if (is_group) {
+        win32_flush_guest_settings_to_ini();
+    }
+#else
+    (void)is_group;
+#endif
     ret_stdcall(ctx, 2, 0);
 }
 static void fmod_cc_getVolume(CpuCtx* ctx) {

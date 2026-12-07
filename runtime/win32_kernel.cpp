@@ -1,5 +1,6 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "ios_platform.hpp"
 #include <pthread.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -1234,8 +1235,16 @@ static void k32_QueryPerformanceFrequency(CpuCtx* ctx) {
     if (p) MEM64(p) = g_qpf;
     ret_stdcall(ctx, 1, 1);
 }
+static inline uint64_t scit_monotonic_ticks() {
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    return ios_get_monotonic_mach_ticks();
+#else
+    return mach_absolute_time();
+#endif
+}
+
 static void k32_QueryPerformanceCounter(CpuCtx* ctx) {
-    uint64_t v = mach_absolute_time();
+    uint64_t v = scit_monotonic_ticks();
     if (__builtin_expect(!g_qpc_raw_ticks, 0)) {
         v = (v * (uint64_t)g_tb.numer) / (uint64_t)g_tb.denom;
     }
@@ -1244,7 +1253,7 @@ static void k32_QueryPerformanceCounter(CpuCtx* ctx) {
     ret_stdcall(ctx, 1, 1);
 }
 static void k32_GetTickCount(CpuCtx* ctx) {
-    uint64_t ms = ((mach_absolute_time() * (uint64_t)g_tb.numer) / (uint64_t)g_tb.denom) / 1000000ull;
+    uint64_t ms = ((scit_monotonic_ticks() * (uint64_t)g_tb.numer) / (uint64_t)g_tb.denom) / 1000000ull;
     ret_stdcall(ctx, 0, (uint32_t)ms);
 }
 static uint64_t unix_to_filetime(time_t sec, uint32_t usec) {

@@ -1,7 +1,10 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "ios_platform.hpp"
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 #include <SDL.h>
 #include <SDL_metal.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -12,10 +15,14 @@
 #include <deque>
 #include <mutex>
 #include <vector>
+#include <cmath>
+#include <algorithm>
 
-// Shared SDL2 window state (also accessed by d3d9_metal.mm and input_sdl.cpp)
+// Shared window state (also accessed by d3d9_metal.mm and input_sdl.cpp)
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 SDL_Window*    g_sdl_window = nullptr;
 SDL_MetalView  g_sdl_metal_view = nullptr;
+#endif
 int            g_win_width = 1280;
 int            g_win_height = 720;
 bool           g_quit_requested = false;
@@ -29,6 +36,7 @@ struct WinMsg {
 };
 static std::deque<WinMsg> g_msg_queue;
 
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 // Map SDL_Keycode / SDL_Scancode to Win32 VK_* codes
 static uint32_t sdl_to_vk(SDL_Keycode k) {
     if (k >= SDLK_a && k <= SDLK_z) return 'A' + (k - SDLK_a);
@@ -63,10 +71,12 @@ static uint32_t sdl_to_vk(SDL_Keycode k) {
 }
 
 extern void input_sdl_handle_event(const SDL_Event& ev);
+#endif
 extern void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h);
 extern void d3d9_get_ui_metrics(uint32_t& out_ui_w, uint32_t& out_ui_h, float& out_sx, float& out_sy);
 extern bool g_d3d9_device_created;
 
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
     int ww = g_win_width, wh = g_win_height;
     if (g_sdl_window) SDL_GetWindowSize(g_sdl_window, &ww, &wh);
@@ -80,8 +90,10 @@ static void scale_mouse_to_guest(int sx, int sy, int& gx, int& gy) {
     gx = (int)((int64_t)sx * (int64_t)ui_w / ww);
     gy = (int)((int64_t)sy * (int64_t)ui_h / wh);
 }
+#endif
 
 #include <time.h>
+#include <unistd.h>
 
 static void win32_pump_sdl_events_impl(bool force) {
     static uint64_t last_pump_ns = 0;
@@ -90,6 +102,11 @@ static void win32_pump_sdl_events_impl(bool force) {
         return;
     }
     last_pump_ns = now_ns;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    ios_drain_win_messages([](uint32_t msg, uint32_t wp, uint32_t lp) {
+        g_msg_queue.push_back({0x00010001u, msg, wp, lp});
+    });
+#else
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         input_sdl_handle_event(ev);
@@ -145,6 +162,7 @@ static void win32_pump_sdl_events_impl(bool force) {
             default: break;
         }
     }
+#endif
 }
 
 void win32_pump_sdl_events() {
@@ -160,6 +178,11 @@ void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = 
     if (h < 240) h = 720;
     g_win_width = w;
     g_win_height = h;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    (void)title;
+    (void)fullscreen_mode;
+    return;
+#else
     // Allow explicit developer/test override via SCIT_WINDOWED=1
     const char* win_env = std::getenv("SCIT_WINDOWED");
     bool force_windowed = (win_env && std::atoi(win_env) != 0);
@@ -229,6 +252,7 @@ void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = 
             SDL_SetWindowPosition(g_sdl_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         }
     }
+#endif
 }
 
 // --- USER32 ---
@@ -253,9 +277,11 @@ static void u32_CreateWindowExA(CpuCtx* ctx) {
     ret_stdcall(ctx, 12, 0x00010001u);
 }
 static void u32_DestroyWindow(CpuCtx* ctx) {
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
     if (g_sdl_window) {
         SDL_HideWindow(g_sdl_window);
     }
+#endif
     ret_stdcall(ctx, 1, 1);
 }
 static void u32_ShowWindow(CpuCtx* ctx)    { ret_stdcall(ctx, 2, 1); }
@@ -265,7 +291,9 @@ static void u32_LoadCursorA(CpuCtx* ctx)   { ret_stdcall(ctx, 2, 0x1002u); }
 static void u32_SetCursor(CpuCtx* ctx)     { ret_stdcall(ctx, 1, 0x1002u); }
 static void u32_ShowCursor(CpuCtx* ctx) {
     int show = (int)stack_arg(ctx, 0);
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
     if (g_sdl_window) SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
+#endif
     ret_stdcall(ctx, 1, show ? 0u : 0xFFFFFFFFu);
 }
 static void u32_ClipCursor(CpuCtx* ctx) { ret_stdcall(ctx, 1, 1); }
@@ -295,9 +323,14 @@ static void u32_ClientToScreen(CpuCtx* ctx)   { ret_stdcall(ctx, 2, 1); }
 static void u32_ScreenToClient(CpuCtx* ctx)   { ret_stdcall(ctx, 2, 1); }
 static void u32_GetCursorPos(CpuCtx* ctx) {
     uint32_t p = stack_arg(ctx, 0);
-    int mx = 0, my = 0, gx = 0, gy = 0;
+    int gx = 0, gy = 0;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    ios_get_cursor_pos(gx, gy);
+#else
+    int mx = 0, my = 0;
     if (g_sdl_window) SDL_GetMouseState(&mx, &my);
     scale_mouse_to_guest(mx, my, gx, gy);
+#endif
     if (p) { MEM32(p) = (uint32_t)gx; MEM32(p + 4) = (uint32_t)gy; }
     ret_stdcall(ctx, 1, 1);
 }
@@ -319,7 +352,7 @@ static void u32_PeekMessageA(CpuCtx* ctx) {
         MEM32(msg_va + 4)  = m.msg;
         MEM32(msg_va + 8)  = m.wparam;
         MEM32(msg_va + 12) = m.lparam;
-        MEM32(msg_va + 16) = SDL_GetTicks();
+        MEM32(msg_va + 16) = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull);
         MEM32(msg_va + 20) = 0;
         MEM32(msg_va + 24) = 0;
     }
@@ -329,7 +362,7 @@ static void u32_GetMessageA(CpuCtx* ctx) {
     uint32_t msg_va = stack_arg(ctx, 0);
     while (g_msg_queue.empty() && !g_quit_requested) {
         win32_pump_sdl_events_force();
-        SDL_Delay(2);
+        usleep(2000);
     }
     if (g_msg_queue.empty()) { ret_stdcall(ctx, 4, 0); return; }
     WinMsg m = g_msg_queue.front();
@@ -364,6 +397,7 @@ struct RegEntry {
     uint32_t type = 4; // REG_DWORD
     std::vector<uint8_t> data;
 };
+static std::mutex g_reg_mtx;
 static std::unordered_map<std::string, RegEntry> g_reg_store;
 static std::unordered_map<uint32_t, std::string> g_reg_handles;
 static uint32_t g_next_reg_handle = 0x3010u;
@@ -466,6 +500,7 @@ static void adv_OpenProcessToken(CpuCtx* ctx) {
     ret_stdcall(ctx, 3, 1);
 }
 static void adv_RegCreateKeyExA(CpuCtx* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
     reg_ensure_loaded();
     std::string subkey = reg_norm(guest_read_cstr(stack_arg(ctx, 1)));
     uint32_t out = stack_arg(ctx, 7);
@@ -475,6 +510,7 @@ static void adv_RegCreateKeyExA(CpuCtx* ctx) {
     ret_stdcall(ctx, 9, 0); // ERROR_SUCCESS
 }
 static void adv_RegQueryValueExA(CpuCtx* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
     reg_ensure_loaded();
     uint32_t hkey = stack_arg(ctx, 0);
     std::string val_name = guest_read_cstr(stack_arg(ctx, 1));
@@ -501,6 +537,7 @@ static void adv_RegQueryValueExA(CpuCtx* ctx) {
     ret_stdcall(ctx, 6, 0);
 }
 static void adv_RegSetValueExA(CpuCtx* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
     reg_ensure_loaded();
     uint32_t hkey = stack_arg(ctx, 0);
     std::string val_name = guest_read_cstr(stack_arg(ctx, 1));
@@ -558,9 +595,91 @@ static void adv_RegSetValueExA(CpuCtx* ctx) {
     ret_stdcall(ctx, 6, 0);
 }
 static void adv_RegCloseKey(CpuCtx* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
     uint32_t hkey = stack_arg(ctx, 0);
     g_reg_handles.erase(hkey);
     ret_stdcall(ctx, 1, 0);
+}
+
+// Safely snapshot live guest CSettings (singleton at 0x00779B78) directly into settings.ini.
+// In SantaClausInTrouble.exe, CSettings::~CSettings (sub_0058A500) normally writes these Registry keys
+// ONLY during clean process shutdown, which never runs when an iOS app is backgrounded or swiped away.
+void win32_flush_guest_settings_to_ini() {
+    if (!g_d3d9_device_created || !g_mem_base) return;
+    constexpr uint32_t kCSettingsVA = 0x00779B78u;
+    if (MEM32(kCSettingsVA + 0xE4u) == 0u) return; // settings not initialized yet
+
+    // Read base MSVC std::string at CSettings+0xD4 (SSO buffer when cap < 16, else heap ptr)
+    std::string base_key;
+    uint32_t str_len = MEM32(kCSettingsVA + 0xD4u + 0x10u);
+    uint32_t str_cap = MEM32(kCSettingsVA + 0xD4u + 0x14u);
+    if (str_len > 0u && str_len < 256u) {
+        uint32_t str_ptr = (str_cap >= 16u) ? MEM32(kCSettingsVA + 0xD4u) : (kCSettingsVA + 0xD4u);
+        if (str_ptr >= 0x00010000u && str_ptr + str_len < 0x7FFF0000u) {
+            base_key.assign((const char*)MEM_PTR(str_ptr), str_len);
+            base_key = reg_norm(base_key);
+        }
+    }
+    if (base_key.empty()) {
+        base_key = "software/joymania development/santa claus in trouble";
+    }
+
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
+    reg_ensure_loaded();
+
+    bool dirty = false;
+    auto put_dword = [&](const std::string& full_key, uint32_t dw) {
+        auto it = g_reg_store.find(full_key);
+        if (it != g_reg_store.end() && it->second.type == 4 && it->second.data.size() == 4) {
+            uint32_t cur = 0;
+            std::memcpy(&cur, it->second.data.data(), 4);
+            if (cur == dw) return;
+        }
+        RegEntry e;
+        e.type = 4;
+        e.data.resize(4);
+        std::memcpy(e.data.data(), &dw, 4);
+        g_reg_store[full_key] = std::move(e);
+        dirty = true;
+    };
+
+    // Audio group volumes: float[8] at CSettings+0x8C, persisted as 0..1000 DWORDs (grp_volume00..07)
+    for (int i = 0; i < 8; i++) {
+        float vol = MEMF32(kCSettingsVA + 0x8Cu + (uint32_t)i * 4u);
+        if (!std::isfinite(vol)) continue;
+        vol = std::clamp(vol, 0.0f, 1.0f);
+        uint32_t dw = (uint32_t)std::lround((double)vol * 1000.0);
+        char name[32];
+        std::snprintf(name, sizeof(name), "/audio/grp_volume%02d", i);
+        put_dword(base_key + name, dw);
+    }
+
+    // Display settings: vsynch (+0xD0), fullscreen (+0xB4), resolution_w (+0xB8), resolution_h (+0xBC)
+    uint32_t vsynch = MEM8(kCSettingsVA + 0xD0u) ? 1u : 0u;
+    if (vsynch != 1u || g_reg_store.find(base_key + "/display/vsynch") != g_reg_store.end()) {
+        put_dword(base_key + "/display/vsynch", vsynch);
+    }
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
+    uint32_t fs = MEM8(kCSettingsVA + 0xB4u) ? 1u : 0u;
+    uint32_t rw = MEM32(kCSettingsVA + 0xB8u);
+    uint32_t rh = MEM32(kCSettingsVA + 0xBCu);
+    uint32_t def_w = 1920, def_h = 1080;
+    d3d9_get_target_resolution(def_w, def_h);
+    if (fs != 1u || g_reg_store.find(base_key + "/display/fullscreen") != g_reg_store.end()) {
+        put_dword(base_key + "/display/fullscreen", fs);
+    }
+    if (rw >= 320u && rw <= 7680u && (rw != def_w || g_reg_store.find(base_key + "/display/resolution_w") != g_reg_store.end())) {
+        put_dword(base_key + "/display/resolution_w", rw);
+    }
+    if (rh >= 240u && rh <= 4320u && (rh != def_h || g_reg_store.find(base_key + "/display/resolution_h") != g_reg_store.end())) {
+        put_dword(base_key + "/display/resolution_h", rh);
+    }
+#endif
+
+    if (dirty) {
+        reg_save_to_disk();
+        std::printf("[advapi32] Flushed %zu settings to %s\n", g_reg_store.size(), reg_store_path().c_str());
+    }
 }
 
 static void sh32_SHGetSpecialFolderPathA(CpuCtx* ctx) {

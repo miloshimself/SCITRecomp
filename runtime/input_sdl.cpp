@@ -1,6 +1,10 @@
 #include "thunk_bridge.hpp"
 #include "guest_mem.hpp"
+#include "ios_platform.hpp"
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 #include <SDL.h>
+#endif
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -13,6 +17,7 @@ static int32_t g_mouse_dx = 0;
 static int32_t g_mouse_dy = 0;
 static int32_t g_mouse_dz = 0;
 static uint8_t g_mouse_btns[4] = {};
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 static SDL_GameController* g_gamepad = nullptr;
 
 // Map SDL_Scancode to DirectInput DIK_* code
@@ -110,6 +115,7 @@ void input_sdl_handle_event(const SDL_Event& ev) {
         default: break;
     }
 }
+#endif // !TARGET_OS_IOS
 
 // --- DirectInput8 COM Objects ---
 enum DiDevType { DI_DEV_KEYBOARD = 1, DI_DEV_MOUSE = 2, DI_DEV_JOYSTICK = 3 };
@@ -139,8 +145,14 @@ static void didev_GetDeviceState(CpuCtx* ctx) {
     if (!dst || !dev) { ret_stdcall(ctx, 3, 0); return; }
     std::memset(MEM_PTR(dst), 0, cb);
     if (dev->type == DI_DEV_KEYBOARD) {
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        ios_poll_keyboard(g_dik_keys);
+#endif
         std::memcpy(MEM_PTR(dst), g_dik_keys, std::min<uint32_t>(cb, 256));
     } else if (dev->type == DI_DEV_MOUSE && cb >= 16) {
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        ios_poll_mouse(g_mouse_dx, g_mouse_dy, g_mouse_dz, g_mouse_btns);
+#endif
         // DIMOUSESTATE / DIMOUSESTATE2
         MEM32(dst + 0) = (uint32_t)g_mouse_dx;
         MEM32(dst + 4) = (uint32_t)g_mouse_dy;
@@ -251,6 +263,25 @@ static void dinput8_Create(CpuCtx* ctx) {
 static void xinput_GetState(CpuCtx* ctx) {
     uint32_t idx = stack_arg(ctx, 0);
     uint32_t state_va = stack_arg(ctx, 1);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    IosGamepadState gp;
+    ios_poll_gamepad(gp);
+    if (idx != 0 || !gp.connected) {
+        ret_stdcall(ctx, 2, 1167u);
+        return;
+    }
+    static uint32_t pkt = 1;
+    std::memset(MEM_PTR(state_va), 0, 16);
+    MEM32(state_va + 0) = pkt++;
+    MEM16(state_va + 4) = gp.buttons;
+    MEM8(state_va + 6)  = gp.left_trigger;
+    MEM8(state_va + 7)  = gp.right_trigger;
+    MEM16(state_va + 8)  = (uint16_t)gp.lx;
+    MEM16(state_va + 10) = (uint16_t)gp.ly;
+    MEM16(state_va + 12) = (uint16_t)gp.rx;
+    MEM16(state_va + 14) = (uint16_t)gp.ry;
+    ret_stdcall(ctx, 2, 0); // ERROR_SUCCESS
+#else
     if (idx != 0 || !g_gamepad) {
         ret_stdcall(ctx, 2, 1167u); // ERROR_DEVICE_NOT_CONNECTED
         return;
@@ -281,17 +312,26 @@ static void xinput_GetState(CpuCtx* ctx) {
     MEM16(state_va + 12) = (uint16_t)SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_RIGHTX);
     MEM16(state_va + 14) = (uint16_t)(-SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_RIGHTY));
     ret_stdcall(ctx, 2, 0); // ERROR_SUCCESS
+#endif
 }
 
 static void xinput_SetState(CpuCtx* ctx) {
     uint32_t idx = stack_arg(ctx, 0);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    ret_stdcall(ctx, 2, (idx == 0) ? 0u : 1167u);
+#else
     ret_stdcall(ctx, 2, (idx == 0 && g_gamepad) ? 0u : 1167u);
+#endif
 }
 
 static void xinput_GetCapabilities(CpuCtx* ctx) {
     uint32_t idx = stack_arg(ctx, 0);
     uint32_t cap = stack_arg(ctx, 2);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    if (idx != 0) { ret_stdcall(ctx, 3, 1167u); return; }
+#else
     if (idx != 0 || !g_gamepad) { ret_stdcall(ctx, 3, 1167u); return; }
+#endif
     if (cap) { std::memset(MEM_PTR(cap), 0, 20); MEM8(cap) = 1; MEM8(cap + 1) = 1; }
     ret_stdcall(ctx, 3, 0);
 }

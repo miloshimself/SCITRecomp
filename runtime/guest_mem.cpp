@@ -1,5 +1,6 @@
 #include "guest_mem.hpp"
 #include "recomp_registry.h"
+#include "ios_platform.hpp"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -69,10 +71,19 @@ static bool commit_region(uint32_t va, uint32_t size) {
 }
 
 bool guest_mem_init() {
-    // Reserve 4 GB contiguous virtual space
-    void* base = mmap(nullptr, 4ULL << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    // iOS has tighter per-process virtual address limits than macOS; our entire
+    // guest address map (modules, heap, stacks, COM objects, thunks) lives in
+    // 0x00000000 .. 0x7FFFFFFF (2 GB).
+    static constexpr size_t kGuestReserveBytes = 2ULL << 30;
+    const char* kGuestReserveLabel = "2GB";
+#else
+    static constexpr size_t kGuestReserveBytes = 4ULL << 30;
+    const char* kGuestReserveLabel = "4GB";
+#endif
+    void* base = mmap(nullptr, kGuestReserveBytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (base == MAP_FAILED) {
-        std::perror("[guest_mem] mmap 4GB failed");
+        std::perror("[guest_mem] mmap guest window failed");
         return false;
     }
     g_mem_base = (uint8_t*)base;
@@ -87,7 +98,7 @@ bool guest_mem_init() {
     // Also commit synthetic thunk VA page 0x7F000000..0x7F100000 just in case guest reads thunk slots
     commit_region(0x7F000000u, 1u << 20);
 
-    std::printf("[guest_mem] Reserved 4GB guest window at host %p\n", (void*)g_mem_base);
+    std::printf("[guest_mem] Reserved %s guest window at host %p\n", kGuestReserveLabel, (void*)g_mem_base);
     return true;
 }
 
@@ -258,9 +269,16 @@ static void w32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
 
 bool guest_load_all_modules(const std::string& game_dir) {
     g_game_dir = game_dir;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    g_save_dir = ios_get_save_dir();
+#else
     const char* home = std::getenv("HOME");
     g_save_dir = std::string(home ? home : "/tmp") + "/Library/Application Support/SantaClausInTrouble";
-    mkdir(g_save_dir.c_str(), 0755);
+#endif
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(g_save_dir, ec);
+    }
 
     for (uint32_t i = 0; i < g_recomp_module_count; i++) {
         const auto& m = g_recomp_modules[i];

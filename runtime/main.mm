@@ -1,4 +1,9 @@
+#include "ios_platform.hpp"
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+#import <Foundation/Foundation.h>
+#else
 #import <Cocoa/Cocoa.h>
+#endif
 #include "guest_mem.hpp"
 #include "thunk_bridge.hpp"
 #include "recomp_registry.h"
@@ -26,7 +31,11 @@ static void crash_handler(int sig, siginfo_t* info, void* uctx) {
     _exit(128 + sig);
 }
 
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+int scit_run_game_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     struct sigaction sa = {};
@@ -38,6 +47,10 @@ int main(int argc, char** argv) {
         d3d9_prewarm_shaders_early();
         namespace fs = std::filesystem;
         std::string game_dir;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        (void)argc; (void)argv;
+        game_dir = ios_get_bundle_game_dir();
+#else
         if (argc >= 2 && std::strncmp(argv[1], "-psn_", 5) != 0) {
             game_dir = argv[1];
         }
@@ -105,6 +118,7 @@ int main(int argc, char** argv) {
             }
         }
         if (game_dir.empty()) game_dir = "../Santa Claus in Trouble";
+#endif
 
         std::printf("=========================================================\n");
         std::printf("  Santa Claus in Trouble HD — Native Apple Silicon Recomp\n");

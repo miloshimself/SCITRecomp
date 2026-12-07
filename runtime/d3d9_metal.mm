@@ -1,11 +1,17 @@
 #import <Metal/Metal.h>
-#import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include "d3d9_internal.hpp"
+#include "ios_platform.hpp"
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#include <unistd.h>
+#else
+#import <AppKit/AppKit.h>
 #include <SDL.h>
 #include <SDL_metal.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -20,13 +26,16 @@
 #include <fstream>
 #include <sstream>
 
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
 extern SDL_Window*   g_sdl_window;
 extern SDL_MetalView g_sdl_metal_view;
+#endif
 extern int           g_win_width;
 extern int           g_win_height;
 extern void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = -1);
 extern void win32_pump_sdl_events();
 extern void win32_pump_sdl_events_force();
+extern void win32_flush_guest_settings_to_ini();
 
 bool g_d3d9_device_created = false;
 
@@ -123,6 +132,11 @@ void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h) {
         }
     }
     if (w == 0 || h == 0) {
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        ios_get_screen_pixels(w, h);
+        w &= ~1u;
+        h &= ~1u;
+#else
         @autoreleasepool {
             NSScreen* scr = [NSScreen mainScreen];
             if (!scr) {
@@ -142,6 +156,7 @@ void d3d9_get_target_resolution(uint32_t& out_w, uint32_t& out_h) {
                 }
             }
         }
+#endif
     }
     if (w == 0 || h == 0) { w = 1920; h = 1080; }
     s_w = w; s_h = h;
@@ -152,6 +167,9 @@ uint32_t d3d9_get_display_refresh_hz() {
     static uint32_t s_hz = 0;
     if (s_hz != 0) return s_hz;
     uint32_t best = 0;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    best = ios_get_display_refresh_hz();
+#else
     @autoreleasepool {
         NSScreen* mainScr = [NSScreen mainScreen];
         if (mainScr) {
@@ -173,6 +191,7 @@ uint32_t d3d9_get_display_refresh_hz() {
             }
         }
     }
+#endif
     if (best < 60) best = 60;
     if (best > 240) best = 240;
     s_hz = best;
@@ -252,11 +271,20 @@ static MTLPixelFormat d3d9_to_mtl_format(uint32_t fmt) {
         case D3DFMT_R32F:         return MTLPixelFormatR32Float;
         case D3DFMT_G32R32F:      return MTLPixelFormatRG32Float;
         case D3DFMT_A32B32G32R32F:return MTLPixelFormatRGBA32Float;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        // iOS Metal does not expose BC1/BC2/BC3 (DXT1/3/5); decode on upload to RGBA8Unorm
+        case D3DFMT_DXT1:
+        case D3DFMT_DXT2:
+        case D3DFMT_DXT3:
+        case D3DFMT_DXT4:
+        case D3DFMT_DXT5:         return MTLPixelFormatRGBA8Unorm;
+#else
         case D3DFMT_DXT1:         return MTLPixelFormatBC1_RGBA;
         case D3DFMT_DXT2:
         case D3DFMT_DXT3:         return MTLPixelFormatBC2_RGBA;
         case D3DFMT_DXT4:
         case D3DFMT_DXT5:         return MTLPixelFormatBC3_RGBA;
+#endif
         case D3DFMT_D24S8:
         case D3DFMT_D24X8:
         case D3DFMT_INTZ:
@@ -463,6 +491,16 @@ struct D3D9Device {
     id<MTLBuffer> ring_buf[3] = { nil, nil, nil };
     uint32_t ring_idx = 0;
     uint32_t ring_off = 0;
+    dispatch_semaphore_t inflight_sem = nil;
+    bool frame_sem_acquired = false;
+    uint32_t layer_w = 0;
+    uint32_t layer_h = 0;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    uint64_t prof_nd_ns = 0;
+    uint64_t prof_sem_ns = 0;
+    std::atomic<uint64_t> prof_gpu_us{0};
+    std::atomic<uint32_t> prof_gpu_cnt{0};
+#endif
 
     // Per-encoder Metal state tracking (reset on every new MTLRenderCommandEncoder)
     __unsafe_unretained id<MTLRenderPipelineState> enc_pso = nil;
@@ -758,8 +796,38 @@ static id<MTLBuffer> dev_ring_alloc(D3D9Device* dev, const void* src, size_t byt
     return [dev->mtl_dev newBufferWithBytes:src length:std::max<size_t>(16u, bytes) options:MTLResourceStorageModeShared];
 }
 
+static void dev_set_layer_drawable_size(D3D9Device* dev, uint32_t w, uint32_t h) {
+    if (!dev || !dev->metal_layer) return;
+    if (dev->layer_w == w && dev->layer_h == h) return;
+    dev->layer_w = w;
+    dev->layer_h = h;
+    CAMetalLayer* layer = dev->metal_layer;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    dispatch_block_t blk = ^{
+        layer.drawableSize = CGSizeMake(w, h);
+    };
+    if ([NSThread isMainThread]) blk();
+    else dispatch_sync(dispatch_get_main_queue(), blk);
+#else
+    layer.drawableSize = CGSizeMake(w, h);
+#endif
+}
+
 static void dev_ensure_cmd_buf(D3D9Device* dev) {
     if (!dev->cmd_buf) {
+        if (dev->inflight_sem && !dev->frame_sem_acquired) {
+            // Pace CPU to at most 3 in-flight frames so ring_buf[0..2] is never raced
+            // and CAMetalLayer.nextDrawable never double-stalls on VSync.
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+            long res = dispatch_semaphore_wait(dev->inflight_sem,
+                                               dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)));
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+            dev->prof_sem_ns += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+#endif
+            dev->frame_sem_acquired = (res == 0);
+        }
         dev->cmd_buf = [dev->mtl_queue commandBuffer];
     }
 }
@@ -767,11 +835,18 @@ static void dev_ensure_cmd_buf(D3D9Device* dev) {
 static void dev_ensure_drawable(D3D9Device* dev) {
     dev_ensure_cmd_buf(dev);
     if (!dev->drawable && dev->metal_layer) {
-        CGSize want = CGSizeMake(dev->bb_width, dev->bb_height);
-        if (dev->metal_layer.drawableSize.width != want.width || dev->metal_layer.drawableSize.height != want.height) {
-            dev->metal_layer.drawableSize = want;
+        if (__builtin_expect(dev->layer_w != dev->bb_width || dev->layer_h != dev->bb_height, 0)) {
+            dev_set_layer_drawable_size(dev, dev->bb_width, dev->bb_height);
         }
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (void* raw_d = ios_acquire_next_drawable()) {
+            dev->drawable = (id<CAMetalDrawable>)CFBridgingRelease(raw_d);
+        }
+        dev->prof_nd_ns += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+#else
         dev->drawable = [dev->metal_layer nextDrawable];
+#endif
     }
 }
 
@@ -924,11 +999,129 @@ D3D9Texture* d3d9_create_texture_internal(D3D9Device* dev, int kind, uint32_t w,
     return tex;
 }
 
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+// Software DXT1 / DXT3 / DXT5 -> RGBA8 decoder for iOS Metal (which lacks BC1-BC3 hardware formats)
+static inline void dxt_unpack_rgb565(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
+    uint8_t r5 = (uint8_t)((c >> 11) & 0x1Fu);
+    uint8_t g6 = (uint8_t)((c >> 5)  & 0x3Fu);
+    uint8_t b5 = (uint8_t)(c & 0x1Fu);
+    r = (uint8_t)((r5 << 3) | (r5 >> 2));
+    g = (uint8_t)((g6 << 2) | (g6 >> 4));
+    b = (uint8_t)((b5 << 3) | (b5 >> 2));
+}
+
+static void dxt_decode_color_block(const uint8_t* blk, bool is_dxt1, uint8_t out_rgba[16][4]) {
+    uint16_t c0 = (uint16_t)(blk[0] | (blk[1] << 8));
+    uint16_t c1 = (uint16_t)(blk[2] | (blk[3] << 8));
+    uint8_t pal[4][4];
+    dxt_unpack_rgb565(c0, pal[0][0], pal[0][1], pal[0][2]); pal[0][3] = 255;
+    dxt_unpack_rgb565(c1, pal[1][0], pal[1][1], pal[1][2]); pal[1][3] = 255;
+    if (!is_dxt1 || c0 > c1) {
+        for (int i = 0; i < 3; i++) {
+            pal[2][i] = (uint8_t)((2 * pal[0][i] + pal[1][i] + 1) / 3);
+            pal[3][i] = (uint8_t)((pal[0][i] + 2 * pal[1][i] + 1) / 3);
+        }
+        pal[2][3] = 255;
+        pal[3][3] = 255;
+    } else {
+        for (int i = 0; i < 3; i++) {
+            pal[2][i] = (uint8_t)((pal[0][i] + pal[1][i]) >> 1);
+            pal[3][i] = 0;
+        }
+        pal[2][3] = 255;
+        pal[3][3] = 0;
+    }
+    uint32_t bits = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) | ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+    for (int i = 0; i < 16; i++) {
+        uint32_t idx = (bits >> (i * 2)) & 3u;
+        out_rgba[i][0] = pal[idx][0];
+        out_rgba[i][1] = pal[idx][1];
+        out_rgba[i][2] = pal[idx][2];
+        out_rgba[i][3] = pal[idx][3];
+    }
+}
+
+static void decode_dxt_slice_to_rgba8(uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* src, uint32_t src_pitch, uint8_t* dst) {
+    bool is_dxt1 = (fmt == D3DFMT_DXT1);
+    bool is_dxt3 = (fmt == D3DFMT_DXT2 || fmt == D3DFMT_DXT3);
+    uint32_t block_bytes = is_dxt1 ? 8u : 16u;
+    uint32_t bx_cnt = std::max(1u, (w + 3u) / 4u);
+    uint32_t by_cnt = std::max(1u, (h + 3u) / 4u);
+    uint32_t row_stride = src_pitch ? src_pitch : (bx_cnt * block_bytes);
+
+    for (uint32_t by = 0; by < by_cnt; by++) {
+        const uint8_t* row = src + (size_t)by * row_stride;
+        for (uint32_t bx = 0; bx < bx_cnt; bx++) {
+            const uint8_t* blk = row + (size_t)bx * block_bytes;
+            uint8_t px[16][4];
+            if (is_dxt1) {
+                dxt_decode_color_block(blk, true, px);
+            } else if (is_dxt3) {
+                dxt_decode_color_block(blk + 8, false, px);
+                for (int i = 0; i < 8; i++) {
+                    uint8_t b = blk[i];
+                    uint8_t a0 = (uint8_t)(b & 0x0Fu);
+                    uint8_t a1 = (uint8_t)(b >> 4);
+                    px[i * 2 + 0][3] = (uint8_t)(a0 | (a0 << 4));
+                    px[i * 2 + 1][3] = (uint8_t)(a1 | (a1 << 4));
+                }
+            } else {
+                // DXT4 / DXT5 interpolated alpha
+                dxt_decode_color_block(blk + 8, false, px);
+                uint8_t a[8];
+                a[0] = blk[0];
+                a[1] = blk[1];
+                if (a[0] > a[1]) {
+                    for (int k = 1; k <= 6; k++) {
+                        a[k + 1] = (uint8_t)(((7 - k) * a[0] + k * a[1] + 3) / 7);
+                    }
+                } else {
+                    for (int k = 1; k <= 4; k++) {
+                        a[k + 1] = (uint8_t)(((5 - k) * a[0] + k * a[1] + 2) / 5);
+                    }
+                    a[6] = 0;
+                    a[7] = 255;
+                }
+                uint64_t abits = 0;
+                for (int k = 0; k < 6; k++) abits |= ((uint64_t)blk[2 + k]) << (k * 8);
+                for (int i = 0; i < 16; i++) {
+                    px[i][3] = a[(abits >> (i * 3)) & 7u];
+                }
+            }
+            for (uint32_t ly = 0; ly < 4; ly++) {
+                uint32_t py = by * 4u + ly;
+                if (py >= h) break;
+                for (uint32_t lx = 0; lx < 4; lx++) {
+                    uint32_t px_x = bx * 4u + lx;
+                    if (px_x >= w) break;
+                    uint8_t* outp = dst + ((size_t)py * w + px_x) * 4u;
+                    const uint8_t* inp = px[ly * 4u + lx];
+                    outp[0] = inp[0]; outp[1] = inp[1]; outp[2] = inp[2]; outp[3] = inp[3];
+                }
+            }
+        }
+    }
+}
+#endif
+
 void d3d9_upload_surface_data(D3D9Surface* surf, const void* src, uint32_t src_pitch) {
     if (!surf || !src) return;
     id<MTLTexture> mtex = surf->parent_tex ? surf->parent_tex->mtl_tex : surf->mtl_tex;
     if (!mtex || mtex.storageMode == MTLStorageModePrivate) return;
     uint32_t w = surf->width, h = surf->height;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    if (is_dxt_format(surf->format)) {
+        std::vector<uint8_t> rgba((size_t)w * h * 4u);
+        decode_dxt_slice_to_rgba8(surf->format, w, h, (const uint8_t*)src, src_pitch, rgba.data());
+        [mtex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                mipmapLevel:surf->mip_level
+                      slice:surf->cube_face
+                  withBytes:rgba.data()
+                bytesPerRow:w * 4u
+              bytesPerImage:0];
+        return;
+    }
+#endif
     // Handle R8G8B8 (24-bit) -> BGRA8 conversion if needed
     if (surf->format == D3DFMT_R8G8B8) {
         std::vector<uint8_t> tmp(w * h * 4);
@@ -957,6 +1150,25 @@ void d3d9_upload_volume_level(D3D9Texture* tex, uint32_t level, const void* src,
     uint32_t w = std::max(1u, tex->width >> level);
     uint32_t h = std::max(1u, tex->height >> level);
     uint32_t d = std::max(1u, tex->depth >> level);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    if (is_dxt_format(tex->format)) {
+        size_t slice_rgba = (size_t)w * h * 4u;
+        std::vector<uint8_t> rgba(slice_rgba * d);
+        for (uint32_t z = 0; z < d; z++) {
+            decode_dxt_slice_to_rgba8(tex->format, w, h,
+                                      (const uint8_t*)src + (size_t)z * slice_pitch,
+                                      row_pitch,
+                                      rgba.data() + z * slice_rgba);
+        }
+        [tex->mtl_tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, d)
+                        mipmapLevel:level
+                              slice:0
+                          withBytes:rgba.data()
+                        bytesPerRow:w * 4u
+                      bytesPerImage:slice_rgba];
+        return;
+    }
+#endif
     [tex->mtl_tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, d)
                     mipmapLevel:level
                           slice:0
@@ -1904,8 +2116,10 @@ static void dev_Reset(CpuCtx* ctx) {
             }
             bool want_vsync = d3d9_want_vsync(present_interval);
             if (dev->metal_layer) {
-                dev->metal_layer.drawableSize = CGSizeMake(w, h);
+                dev_set_layer_drawable_size(dev, w, h);
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
                 dev->metal_layer.displaySyncEnabled = want_vsync ? YES : NO;
+#endif
             }
             std::printf("[d3d9_metal] Device Reset (%ux%u, fullscreen=%s, vsync=%s)\n",
                         w, h, (windowed == 0u) ? "on" : "off", want_vsync ? "on" : "off");
@@ -1956,6 +2170,52 @@ static void dev_Present(CpuCtx* ctx) {
         uint64_t next_frame = dev->frame_count + 1;
         bool want_cap = (cap_dir && (next_frame == 10 || next_frame == 150));
         if (dev->cmd_buf) {
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+            if (ios_is_backgrounded()) {
+                // Never submit GPU work while iOS app is backgrounded
+                dev->cmd_buf = nil;
+                dev->drawable = nil;
+                if (dev->frame_sem_acquired && dev->inflight_sem) {
+                    dispatch_semaphore_signal(dev->inflight_sem);
+                    dev->frame_sem_acquired = false;
+                }
+            } else {
+                if (dev->frame_sem_acquired && dev->inflight_sem) {
+                    dispatch_semaphore_t sem = dev->inflight_sem;
+                    D3D9Device* dev_ptr = dev;
+                    [dev->cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                        double gt = cb.GPUEndTime - cb.GPUStartTime;
+                        if (gt > 0.0 && gt < 1.0) {
+                            dev_ptr->prof_gpu_us.fetch_add((uint64_t)(gt * 1e6), std::memory_order_relaxed);
+                            dev_ptr->prof_gpu_cnt.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    dev->frame_sem_acquired = false;
+                }
+                if (dev->drawable) {
+                    if (want_cap) cap_tex = dev->drawable.texture;
+                    [dev->cmd_buf presentDrawable:dev->drawable];
+                }
+                [dev->cmd_buf commit];
+                if (want_cap && cap_tex) {
+                    [dev->cmd_buf waitUntilCompleted];
+                    char path[512];
+                    std::snprintf(path, sizeof(path), "%s/frame_%03llu.png", cap_dir, (unsigned long long)next_frame);
+                    save_mtl_texture_png(dev->mtl_dev, dev->mtl_queue, cap_tex, path);
+                }
+                dev->cmd_buf = nil;
+                dev->drawable = nil;
+            }
+#else
+            if (dev->frame_sem_acquired && dev->inflight_sem) {
+                dispatch_semaphore_t sem = dev->inflight_sem;
+                [dev->cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    (void)cb;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dev->frame_sem_acquired = false;
+            }
             if (dev->drawable) {
                 if (want_cap) cap_tex = dev->drawable.texture;
                 [dev->cmd_buf presentDrawable:dev->drawable];
@@ -1969,6 +2229,10 @@ static void dev_Present(CpuCtx* ctx) {
             }
             dev->cmd_buf = nil;
             dev->drawable = nil;
+#endif
+        } else if (dev->frame_sem_acquired && dev->inflight_sem) {
+            dispatch_semaphore_signal(dev->inflight_sem);
+            dev->frame_sem_acquired = false;
         }
         for (D3D9Buffer* b : dev->frame_bound_bufs) b->bound_in_cmd = false;
         dev->frame_bound_bufs.clear();
@@ -2002,7 +2266,11 @@ static void dev_Present(CpuCtx* ctx) {
         static uint64_t s_fps_last_ns = 0;
         static uint64_t s_fps_last_frame = 0;
         uint64_t log_stride = (d3d9_get_config_refresh_hz() >= 100u) ? 120u : 60u;
-        if (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % log_stride) == 0) {
+        bool should_log = (dev->frame_count <= 5 || dev->frame_count == 30 || (dev->frame_count % log_stride) == 0);
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        if (dev->frame_count <= 120 && (dev->frame_count % 10) == 0) should_log = true;
+#endif
+        if (should_log) {
             uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             double fps = 0.0;
             if (s_fps_last_ns && dev->frame_count > s_fps_last_frame) {
@@ -2011,14 +2279,79 @@ static void dev_Present(CpuCtx* ctx) {
             }
             s_fps_last_ns = now_ns;
             s_fps_last_frame = dev->frame_count;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+            uint64_t span = (dev->frame_count > 1) ? std::max<uint64_t>(1u, log_stride) : 1u;
+            double nd_ms = (double)dev->prof_nd_ns / (1e6 * (double)span);
+            double sem_ms = (double)dev->prof_sem_ns / (1e6 * (double)span);
+            dev->prof_nd_ns = 0;
+            dev->prof_sem_ns = 0;
+            uint64_t gus = dev->prof_gpu_us.exchange(0, std::memory_order_relaxed);
+            uint32_t gcnt = dev->prof_gpu_cnt.exchange(0, std::memory_order_relaxed);
+            double gpu_ms = gcnt ? ((double)gus / (1000.0 * (double)gcnt)) : 0.0;
+            std::printf("[d3d9_metal] Presented frame %llu (fps=%.1f dl=%uHz nd=%.1fms sem=%.1fms gpu=%.1fms th=%d api_draws=%llu shaders=%u/%u tex=%u)\n",
+                        (unsigned long long)dev->frame_count, fps, ios_get_live_display_hz(), nd_ms, sem_ms, gpu_ms, ios_get_thermal_state(),
+                        (unsigned long long)dev->api_draw_calls, dev->shader_ok, dev->shader_count, dev->tex_count);
+#else
             std::printf("[d3d9_metal] Presented frame %llu (fps=%.1f api_draws=%llu mtl_draws=%llu shaders=%u/%u tex=%u)\n",
                         (unsigned long long)dev->frame_count, fps, (unsigned long long)dev->api_draw_calls,
                         (unsigned long long)dev->draw_count, dev->shader_ok, dev->shader_count, dev->tex_count);
+#endif
         }
         win32_pump_sdl_events_force();
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        // Periodically check (every 30 frames, ~10ns) if live CSettings values changed and persist to settings.ini
+        if ((dev->frame_count % 30u) == 0u && g_mem_base) {
+            constexpr uint32_t kCSettingsVA = 0x00779B78u;
+            if (MEM32(kCSettingsVA + 0xE4u) != 0u) {
+                static bool s_snap_init = false;
+                static uint32_t s_snap_vols[8] = {};
+                static uint8_t  s_snap_vsync = 0xFFu;
+                bool changed = !s_snap_init;
+                for (int i = 0; i < 8; i++) {
+                    uint32_t bits = MEM32(kCSettingsVA + 0x8Cu + (uint32_t)i * 4u);
+                    if (bits != s_snap_vols[i]) { s_snap_vols[i] = bits; changed = true; }
+                }
+                uint8_t vs = MEM8(kCSettingsVA + 0xD0u);
+                if (vs != s_snap_vsync) { s_snap_vsync = vs; changed = true; }
+                s_snap_init = true;
+                if (changed) {
+                    win32_flush_guest_settings_to_ini();
+                }
+            }
+        }
+        // Stall cleanly while iOS app is suspended/backgrounded so we don't encode Metal work
+        if (ios_is_backgrounded()) {
+            while (ios_is_backgrounded()) {
+                usleep(20000);
+            }
+            // Re-assert User Interactive QoS so iOS immediately schedules SCITGameMain back on Performance cores
+            ios_boost_game_thread_qos();
+            // Reset FPS logging baseline after returning from background
+            s_fps_last_ns = 0;
+            s_fps_last_frame = dev->frame_count;
+            dev->prof_nd_ns = 0;
+            dev->prof_sem_ns = 0;
+            dev->prof_gpu_us.store(0, std::memory_order_relaxed);
+            dev->prof_gpu_cnt.store(0, std::memory_order_relaxed);
+        }
+#endif
     }
     ret_stdcall(ctx, 5, 0);
 }
+
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+void d3d9_ios_wait_for_gpu_idle() {
+    D3D9Device* dev = g_active_d3d9_dev;
+    if (!dev || !dev->mtl_queue) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> fence = [dev->mtl_queue commandBuffer];
+        if (fence) {
+            [fence commit];
+            [fence waitUntilCompleted];
+        }
+    }
+}
+#endif
 
 static void dev_GetBackBuffer(CpuCtx* ctx) {
     D3D9Device* dev = (D3D9Device*)com_get_host_ptr(stack_arg(ctx, 0));
@@ -2957,9 +3290,11 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     bool want_vsync = d3d9_want_vsync(present_interval);
 
     win32_ensure_window((int)w, (int)h, "Santa Claus in Trouble HD (Apple Silicon Metal)", (windowed == 0u) ? 1 : 0);
+#if !(defined(TARGET_OS_IOS) && TARGET_OS_IOS)
     if (windowed == 0u) {
         [NSApp activateIgnoringOtherApps:YES];
     }
+#endif
 
     D3D9Device* dev = new D3D9Device();
     dev->d3d9_com_va = d3d9_va;
@@ -2976,7 +3311,32 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
     for (int i = 0; i < 3; i++) {
         dev->ring_buf[i] = [dev->mtl_dev newBufferWithLength:D3D9Device::kRingSize options:MTLResourceStorageModeShared];
     }
+    dev->inflight_sem = dispatch_semaphore_create(3);
 
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    if (void* raw_layer = ios_get_metal_layer()) {
+        CAMetalLayer* layer = (__bridge CAMetalLayer*)raw_layer;
+        dev->metal_layer = layer;
+        dev->layer_w = w;
+        dev->layer_h = h;
+        id<MTLDevice> mdev = dev->mtl_dev;
+        CGFloat scale = ios_get_screen_scale();
+        dispatch_block_t cfg = ^{
+            layer.device = mdev;
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (srgb) { layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
+            layer.opaque = YES;
+            layer.framebufferOnly = YES;
+            layer.maximumDrawableCount = 3;
+            layer.contentsScale = scale;
+            layer.drawableSize = CGSizeMake(w, h);
+        };
+        if ([NSThread isMainThread]) cfg();
+        else dispatch_sync(dispatch_get_main_queue(), cfg);
+        ios_metal_layer_ready();
+    }
+#else
     if (g_sdl_metal_view) {
         dev->metal_layer = (__bridge CAMetalLayer*)SDL_Metal_GetLayer(g_sdl_metal_view);
         dev->metal_layer.device = dev->mtl_dev;
@@ -2990,7 +3350,10 @@ static void d3d9_CreateDevice(CpuCtx* ctx) {
             dev->metal_layer.contentsScale = [NSScreen mainScreen].backingScaleFactor;
         }
         dev->metal_layer.drawableSize = CGSizeMake(w, h);
+        dev->layer_w = w;
+        dev->layer_h = h;
     }
+#endif
 
     // Default render states
     dev->render_states[7]   = 1; // ZENABLE

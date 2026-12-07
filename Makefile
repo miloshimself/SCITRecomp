@@ -18,7 +18,7 @@ RT_OBJS = $(patsubst runtime/%.cpp,build/rt_obj/%.o,$(RT_CPP_SRCS)) $(patsubst r
 GEN_SRCS = $(wildcard generated/shard_*.c) generated/recomp_registry.c
 GEN_OBJS = $(patsubst generated/%.c,build/gen_obj/%.o,$(GEN_SRCS))
 
-.PHONY: all recompiler lift runtime link run app app-standalone clean
+.PHONY: all recompiler lift runtime link run app app-standalone ios-project ios clean
 
 all: link
 
@@ -64,6 +64,19 @@ app: build/SantaClausInTrouble_arm64
 
 app-standalone: build/SantaClausInTrouble_arm64
 	./scripts/build_app.sh build/SantaClausInTrouble_arm64 "$(GAME_DIR)" "build/Santa Claus in Trouble HD.app" --standalone
+
+ios-project:
+	python3 scripts/generate_ios_xcodeproj.py
+
+ios: ios-project
+	DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
+		-project ios/SCITRecomp.xcodeproj \
+		-scheme SCITRecomp \
+		-sdk iphoneos \
+		-configuration Release \
+		-derivedDataPath build/ios_derived \
+		CODE_SIGNING_ALLOWED=NO \
+		build
 
 clean:
 	rm -rf build generated

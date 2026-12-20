@@ -63,3 +63,5 @@ void register_input_stubs();
 void register_d3d9_stubs();
 void register_d3dx9_stubs();
 void register_fmod_stubs();
+void register_mods_hooks();
+void mods_install_macos_menu();

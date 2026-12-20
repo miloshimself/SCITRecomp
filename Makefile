@@ -12,7 +12,7 @@ GAME_DIR ?= ../Santa Claus in Trouble
 
 RECOMP_SRCS = recompiler/pe_loader.cpp recompiler/cfg_analyzer.cpp recompiler/x86_lifter.cpp recompiler/main.cpp
 RT_CPP_SRCS = runtime/guest_mem.cpp runtime/thunk_bridge.cpp runtime/win32_kernel.cpp runtime/win32_user.cpp runtime/steam_stub.cpp runtime/input_sdl.cpp runtime/d3d9_shader_msl.cpp
-RT_MM_SRCS  = runtime/d3d9_metal.mm runtime/d3dx9.mm runtime/fmod_coreaudio.mm runtime/main.mm
+RT_MM_SRCS  = runtime/d3d9_metal.mm runtime/d3dx9.mm runtime/fmod_coreaudio.mm runtime/mods.mm runtime/main.mm
 
 RT_OBJS = $(patsubst runtime/%.cpp,build/rt_obj/%.o,$(RT_CPP_SRCS)) $(patsubst runtime/%.mm,build/rt_obj/%.o,$(RT_MM_SRCS))
 GEN_SRCS = $(wildcard generated/shard_*.c) generated/recomp_registry.c

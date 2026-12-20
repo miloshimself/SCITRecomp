@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
         register_d3d9_stubs();
         register_d3dx9_stubs();
         register_fmod_stubs();
+        register_mods_hooks();
         thunk_bind_all_imports();
 
         uint32_t stack_top = 0, teb_va = 0;

@@ -200,6 +200,7 @@ void win32_ensure_window(int w, int h, const char* title, int fullscreen_mode = 
             return;
         }
         SDL_RaiseWindow(g_sdl_window);
+        mods_install_macos_menu();
         g_sdl_metal_view = SDL_Metal_CreateView(g_sdl_window);
         std::printf("[SDL] Created native Metal window %dx%d (render %dx%d, fullscreen=%s)\n",
                     win_w, win_h, w, h, want_fs ? "on" : "off");

@@ -168,6 +168,96 @@ def write_icns(out_icns_path, pngs_by_size):
         f.write(b"icns" + struct.pack(">I", 8 + len(body)) + body)
 
 
+def find_actool():
+    for cand in (
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/actool",
+        "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/actool",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("actool")
+    if found:
+        return found
+    try:
+        out = subprocess.check_output(
+            ["xcrun", "--find", "actool"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        if out and os.path.isfile(out):
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def compile_native_macos_icon_with_actool(actool, base_png, out_icns, tmp):
+    """Compile an Apple Icon Composer .icon bundle into Assets.car + AppIcon.icns."""
+    icon_bundle = os.path.join(tmp, "AppIcon.icon")
+    assets_dir = os.path.join(icon_bundle, "Assets")
+    os.makedirs(assets_dir, exist_ok=True)
+
+    icon_png = os.path.join(assets_dir, "icon.png")
+    subprocess.check_call(
+        ["sips", "-s", "format", "png", "-z", "1024", "1024", base_png, "--out", icon_png],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    icon_json = os.path.join(icon_bundle, "icon.json")
+    with open(icon_json, "w") as f:
+        f.write(
+            '{\n'
+            '  "fill" : {\n'
+            '    "automatic-gradient" : "extended-srgb:0.08000,0.12000,0.35000,1.00000"\n'
+            '  },\n'
+            '  "groups" : [\n'
+            '    {\n'
+            '      "layers" : [\n'
+            '        {\n'
+            '          "glass" : false,\n'
+            '          "image-name" : "icon.png",\n'
+            '          "name" : "icon"\n'
+            '        }\n'
+            '      ]\n'
+            '    }\n'
+            '  ],\n'
+            '  "supported-platforms" : {\n'
+            '    "squares" : [\n'
+            '      "macOS"\n'
+            '    ]\n'
+            '  }\n'
+            '}\n'
+        )
+
+    out_dir = os.path.dirname(os.path.abspath(out_icns))
+    partial_plist = os.path.join(tmp, "partial.plist")
+    res = subprocess.run(
+        [
+            actool,
+            icon_bundle,
+            "--compile", out_dir,
+            "--output-format", "human-readable-text",
+            "--output-partial-info-plist", partial_plist,
+            "--app-icon", "AppIcon",
+            "--include-all-app-icons",
+            "--enable-on-demand-resources", "NO",
+            "--development-region", "en",
+            "--target-device", "mac",
+            "--minimum-deployment-target", "13.0",
+            "--platform", "macosx",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    compiled_icns = os.path.join(out_dir, "AppIcon.icns")
+    compiled_car = os.path.join(out_dir, "Assets.car")
+    if res.returncode == 0 and os.path.isfile(compiled_icns) and os.path.isfile(compiled_car):
+        if os.path.abspath(compiled_icns) != os.path.abspath(out_icns):
+            shutil.move(compiled_icns, out_icns)
+        return True
+    return False
+
+
 def main():
     if len(sys.argv) < 3:
         print("Usage: extract_icon.py <SantaClausInTrouble.exe> <out.icns>", file=sys.stderr)
@@ -185,6 +275,11 @@ def main():
         base_png = os.path.join(tmp, "base.png")
         with open(base_png, "wb") as f:
             f.write(pngs[largest_sz])
+
+        actool = find_actool()
+        if actool and compile_native_macos_icon_with_actool(actool, base_png, out_icns, tmp):
+            print(f"[icon] Compiled native macOS Assets.car + {out_icns} via actool")
+            return
 
         final_pngs = {}
         for sz in (16, 32, 64, 128, 256, 512, 1024):

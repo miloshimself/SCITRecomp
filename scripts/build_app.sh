@@ -50,11 +50,15 @@ if [ -n "$SDL2_ORIG" ] && [ -f "$SDL2_ORIG" ]; then
     fi
 fi
 
-# 3. Extract original Windows icon from SantaClausInTrouble.exe -> AppIcon.icns
+# 3. Extract original Windows icon from SantaClausInTrouble.exe -> Assets.car + AppIcon.icns
 ICON_PLIST=""
 if [ -f "$GAME_DIR/SantaClausInTrouble.exe" ]; then
     if python3 "$(dirname "$0")/extract_icon.py" "$GAME_DIR/SantaClausInTrouble.exe" "$RES_DIR/AppIcon.icns"; then
         ICON_PLIST="<key>CFBundleIconFile</key><string>AppIcon</string>"
+        if [ -f "$RES_DIR/Assets.car" ]; then
+            ICON_PLIST="${ICON_PLIST}
+    <key>CFBundleIconName</key><string>AppIcon</string>"
+        fi
     fi
 fi
 

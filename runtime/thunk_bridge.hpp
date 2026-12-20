@@ -53,6 +53,7 @@ static inline void ret_cdecl(CpuCtx* ctx, uint32_t eax_val) {
 // Host -> Guest callback invocation helpers
 uint32_t call_guest_stdcall(CpuCtx* ctx, uint32_t fn_va, const std::vector<uint32_t>& args);
 uint32_t call_guest_cdecl(CpuCtx* ctx, uint32_t fn_va, const std::vector<uint32_t>& args);
+uint32_t call_guest_thiscall(CpuCtx* ctx, uint32_t fn_va, uint32_t this_va, const std::vector<uint32_t>& args);
 
 // Subsystem registration entry points
 void register_win32_kernel();

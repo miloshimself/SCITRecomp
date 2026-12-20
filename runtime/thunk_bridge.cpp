@@ -354,3 +354,24 @@ uint32_t call_guest_cdecl(CpuCtx* ctx, uint32_t fn_va, const std::vector<uint32_
     ctx->esp = saved_esp;
     return ctx->eax;
 }
+
+uint32_t call_guest_thiscall(CpuCtx* ctx, uint32_t fn_va, uint32_t this_va, const std::vector<uint32_t>& args) {
+    uint32_t saved_ebx = ctx->ebx;
+    uint32_t saved_esi = ctx->esi;
+    uint32_t saved_edi = ctx->edi;
+    uint32_t saved_ebp = ctx->ebp;
+    uint32_t saved_esp = ctx->esp;
+    ctx->ecx = this_va;
+    for (int i = (int)args.size() - 1; i >= 0; i--) {
+        push32(ctx, args[i]);
+    }
+    push32(ctx, 0xDEADC0DEu);
+    recomp_icall(ctx, fn_va);
+    uint32_t ret = ctx->eax;
+    ctx->esp = saved_esp;
+    ctx->ebx = saved_ebx;
+    ctx->esi = saved_esi;
+    ctx->edi = saved_edi;
+    ctx->ebp = saved_ebp;
+    return ret;
+}

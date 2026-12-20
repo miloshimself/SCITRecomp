@@ -14,6 +14,13 @@ static uint32_t g_str_english = 0;
 static uint32_t g_str_empty   = 0;
 static uint32_t g_str_player  = 0;
 static uint32_t g_steam_counter = 1;
+static uint64_t g_next_api_call = 1;
+
+struct PendingCallResult {
+    uint32_t cb_va;
+    uint64_t api_call;
+};
+static std::vector<PendingCallResult> g_pending_call_results;
 
 static uint8_t g_avatar_rgba[32 * 32 * 4];
 static bool    g_avatar_loaded = false;
@@ -245,6 +252,21 @@ THISCALL_RET(tc_ret1_2, 2, 1)
 THISCALL_RET(tc_ret1_3, 3, 1)
 THISCALL_RET(tc_ret1_4, 4, 1)
 
+// Return a unique non-zero 64-bit SteamAPICall_t handle so the caller registers
+// its CCallResult and SteamAPI_RunCallbacks can complete it cleanly offline.
+#define THISCALL_NEW_APICALL(name, nargs) \
+    static void name(CpuCtx* ctx) { \
+        uint64_t h = g_next_api_call++; \
+        ctx->edx = (uint32_t)(h >> 32); \
+        ret_stdcall(ctx, nargs, (uint32_t)(h & 0xFFFFFFFFu)); \
+    }
+
+THISCALL_NEW_APICALL(tc_apicall_1, 1)
+THISCALL_NEW_APICALL(tc_apicall_3, 3)
+THISCALL_NEW_APICALL(tc_apicall_4, 4)
+THISCALL_NEW_APICALL(tc_apicall_5, 5)
+THISCALL_NEW_APICALL(tc_apicall_6, 6)
+
 static void steam_apps_get_lang(CpuCtx* ctx) {
     ret_stdcall(ctx, 0, ensure_cstr(g_str_english, "english"));
 }
@@ -381,16 +403,16 @@ static uint32_t get_steam_interface(const std::string& ver) {
                 {"GetUserAchievement", tc_ret0_4},                   // 19 (+0x4c) (CSteamID, char*, bool*)
                 {"GetUserAchievementAndUnlockTime", tc_ret0_5},      // 20 (+0x50) (CSteamID, char*, bool*, uint32*)
                 {"ResetAllStats", tc_ret0_1},                        // 21 (+0x54) (bool)
-                {"FindOrCreateLeaderboard", tc_ret0_3},              // 22 (+0x58) (char*, int, int)
-                {"FindLeaderboard", tc_ret0_1},                      // 23 (+0x5c) (char*) -> SteamAPICall_t
+                {"FindOrCreateLeaderboard", tc_apicall_3},           // 22 (+0x58) (char*, int, int)
+                {"FindLeaderboard", tc_apicall_1},                   // 23 (+0x5c) (char*) -> SteamAPICall_t
                 {"GetLeaderboardName", steam_ret_empty_2},           // 24 (+0x60) (uint64)
                 {"GetLeaderboardEntryCount", tc_ret0_2},             // 25 (+0x64) (uint64)
                 {"GetLeaderboardSortMethod", tc_ret0_2},             // 26 (+0x68) (uint64)
                 {"GetLeaderboardDisplayType", tc_ret0_2},            // 27 (+0x6c) (uint64)
-                {"DownloadLeaderboardEntries", tc_ret0_5},           // 28 (+0x70) (uint64, int, int, int)
-                {"DownloadLeaderboardEntriesForUsers", tc_ret0_4},   // 29 (+0x74) (uint64, CSteamID*, int)
+                {"DownloadLeaderboardEntries", tc_apicall_5},        // 28 (+0x70) (uint64, int, int, int)
+                {"DownloadLeaderboardEntriesForUsers", tc_apicall_4},// 29 (+0x74) (uint64, CSteamID*, int)
                 {"GetDownloadedLeaderboardEntry", tc_ret0_6},        // 30 (+0x78) (uint64, int, Entry*, int*, int)
-                {"UploadLeaderboardScore", tc_ret0_6},               // 31 (+0x7c) (uint64, int, int, int*, int)
+                {"UploadLeaderboardScore", tc_apicall_6},            // 31 (+0x7c) (uint64, int, int, int*, int)
                 {"AttachLeaderboardUGC", tc_ret0_4},                 // 32 (+0x80) (uint64, uint64)
                 {"GetNumberOfCurrentPlayers", tc_ret0_0},            // 33 (+0x84)
                 {"RequestGlobalAchievementPercentages", tc_ret0_0},  // 34 (+0x88)
@@ -511,13 +533,91 @@ static void steam_Init(CpuCtx* ctx) {
                 resolve_player_name().c_str());
     ret_cdecl(ctx, 1);
 }
-static void steam_Shutdown(CpuCtx* ctx)       { ret_cdecl(ctx, 0); }
-static void steam_RunCallbacks(CpuCtx* ctx)   { ret_cdecl(ctx, 0); }
+static void steam_Shutdown(CpuCtx* ctx) {
+    g_pending_call_results.clear();
+    ret_cdecl(ctx, 0);
+}
+
+static void steam_RunCallbacks(CpuCtx* ctx) {
+    // Dispatch any pending SteamAPICall_t results once with a zeroed payload and
+    // bIOFailure=false. For FindLeaderboard, this marks the leaderboard as not found
+    // (rather than retrying on IO failure), breaking the synchronous spin loop in
+    // sub_00601370 when submitting scores on Game Over.
+    size_t budget = g_pending_call_results.size();
+    while (budget > 0 && !g_pending_call_results.empty()) {
+        budget--;
+        PendingCallResult item = g_pending_call_results.front();
+        g_pending_call_results.erase(g_pending_call_results.begin());
+
+        if (item.cb_va < 0x00100000u || item.cb_va >= 0x7F000000u) continue;
+        uint32_t vt_va = MEM32(item.cb_va);
+        if (vt_va < 0x00100000u || vt_va >= 0x7F000000u) continue;
+
+        // MSVC x86-32 CCallbackBase vtable order (overloaded Run() reversed):
+        //   slot 0 (+0x00): void Run(void* pvParam, bool bIOFailure, SteamAPICall_t hAPICall)
+        //   slot 1 (+0x04): void Run(void* pvParam)
+        //   slot 2 (+0x08): int  GetCallbackSizeBytes()
+        uint32_t run_cr_va = MEM32(vt_va + 0x00u);
+        uint32_t get_sz_va = MEM32(vt_va + 0x08u);
+        if (run_cr_va < 0x00100000u || run_cr_va >= 0x7F000000u) continue;
+
+        uint32_t cb_size = 64u;
+        if (get_sz_va >= 0x00100000u && get_sz_va < 0x7F000000u) {
+            uint32_t sz = call_guest_thiscall(ctx, get_sz_va, item.cb_va, {});
+            if (sz > 0u && sz <= 4096u) cb_size = sz;
+        }
+
+        uint32_t aligned = (cb_size + 15u) & ~15u;
+        ctx->esp -= aligned;
+        uint32_t buf_va = ctx->esp;
+        std::memset(MEM_PTR(buf_va), 0, aligned);
+
+        call_guest_thiscall(ctx, run_cr_va, item.cb_va, {
+            buf_va,
+            0u, // bIOFailure = false
+            (uint32_t)(item.api_call & 0xFFFFFFFFu),
+            (uint32_t)(item.api_call >> 32)
+        });
+
+        ctx->esp += aligned;
+    }
+    ret_cdecl(ctx, 0);
+}
+
 static void steam_GetHSteamUser(CpuCtx* ctx)  { ret_cdecl(ctx, 1); }
 static void steam_RegCb(CpuCtx* ctx)          { ret_cdecl(ctx, 0); }
 static void steam_UnregCb(CpuCtx* ctx)        { ret_cdecl(ctx, 0); }
-static void steam_RegCR(CpuCtx* ctx)          { ret_cdecl(ctx, 0); }
-static void steam_UnregCR(CpuCtx* ctx)        { ret_cdecl(ctx, 0); }
+
+static void steam_RegCR(CpuCtx* ctx) {
+    // void SteamAPI_RegisterCallResult(CCallbackBase* pCallback, SteamAPICall_t hAPICall)
+    uint32_t cb_va = stack_arg(ctx, 0);
+    uint64_t h_call = (uint64_t)stack_arg(ctx, 1) | ((uint64_t)stack_arg(ctx, 2) << 32);
+    if (cb_va && h_call) {
+        bool dup = false;
+        for (const auto& p : g_pending_call_results) {
+            if (p.cb_va == cb_va && p.api_call == h_call) { dup = true; break; }
+        }
+        if (!dup) {
+            g_pending_call_results.push_back({ cb_va, h_call });
+        }
+    }
+    ret_cdecl(ctx, 0);
+}
+
+static void steam_UnregCR(CpuCtx* ctx) {
+    // void SteamAPI_UnregisterCallResult(CCallbackBase* pCallback, SteamAPICall_t hAPICall)
+    uint32_t cb_va = stack_arg(ctx, 0);
+    uint64_t h_call = (uint64_t)stack_arg(ctx, 1) | ((uint64_t)stack_arg(ctx, 2) << 32);
+    for (size_t i = 0; i < g_pending_call_results.size(); ) {
+        if (g_pending_call_results[i].cb_va == cb_va &&
+            g_pending_call_results[i].api_call == h_call) {
+            g_pending_call_results.erase(g_pending_call_results.begin() + (ptrdiff_t)i);
+        } else {
+            i++;
+        }
+    }
+    ret_cdecl(ctx, 0);
+}
 
 static void steam_ContextInit(CpuCtx* ctx) {
     uint32_t data = stack_arg(ctx, 0);

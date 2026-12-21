@@ -14,6 +14,11 @@ static int32_t g_mouse_dy = 0;
 static int32_t g_mouse_dz = 0;
 static uint8_t g_mouse_btns[4] = {};
 static SDL_GameController* g_gamepad = nullptr;
+static bool g_suppress_jump_for_sleigh = false;
+
+void input_sdl_set_suppress_jump(bool suppress) {
+    g_suppress_jump_for_sleigh = suppress;
+}
 
 // Map SDL_Scancode to DirectInput DIK_* code
 static uint8_t sdl_scancode_to_dik(SDL_Scancode sc) {
@@ -140,6 +145,9 @@ static void didev_GetDeviceState(CpuCtx* ctx) {
     std::memset(MEM_PTR(dst), 0, cb);
     if (dev->type == DI_DEV_KEYBOARD) {
         std::memcpy(MEM_PTR(dst), g_dik_keys, std::min<uint32_t>(cb, 256));
+        if (g_suppress_jump_for_sleigh && cb > 0x39u) {
+            MEM8(dst + 0x39u) = 0x00u; // suppress Space jump while climbing on Flying Sleigh
+        }
     } else if (dev->type == DI_DEV_MOUSE && cb >= 16) {
         // DIMOUSESTATE / DIMOUSESTATE2
         MEM32(dst + 0) = (uint32_t)g_mouse_dx;
@@ -269,7 +277,7 @@ static void xinput_GetState(CpuCtx* ctx) {
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_RIGHTSTICK))     btns |= 0x0080;
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))   btns |= 0x0100;
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER))  btns |= 0x0200;
-    if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_A))              btns |= 0x1000;
+    if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_A) && !g_suppress_jump_for_sleigh) btns |= 0x1000;
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_B))              btns |= 0x2000;
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_X))              btns |= 0x4000;
     if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_Y))              btns |= 0x8000;
@@ -299,6 +307,54 @@ static void xinput_GetCapabilities(CpuCtx* ctx) {
 static void xinput_Enable(CpuCtx* ctx) {
     // Ordinal #5 in XINPUT1_3.dll is XInputEnable(BOOL enable) -> 1 arg!
     ret_stdcall(ctx, 1, 0);
+}
+
+void input_sdl_get_sleigh_inputs(bool& hold_sleigh, bool& hold_climb, bool& hold_descend,
+                                 float& fwd_axis, float& turn_axis) {
+    win32_pump_sdl_events();
+    int numkeys = 0;
+    const Uint8* ks = SDL_GetKeyboardState(&numkeys);
+    auto key_down = [&](SDL_Scancode sc, uint8_t dik) -> bool {
+        if (g_dik_keys[dik] & 0x80u) return true;
+        return ks && (int)sc < numkeys && ks[sc] != 0;
+    };
+    SDL_Keymod mods = SDL_GetModState();
+
+    bool shift_down = key_down(SDL_SCANCODE_LSHIFT, 0x2Au) ||
+                      key_down(SDL_SCANCODE_RSHIFT, 0x36u) ||
+                      ((mods & KMOD_SHIFT) != 0);
+    bool space_down = key_down(SDL_SCANCODE_SPACE, 0x39u);
+    bool ctrl_down  = key_down(SDL_SCANCODE_LCTRL, 0x1Du) ||
+                      key_down(SDL_SCANCODE_RCTRL, 0x9Du) ||
+                      ((mods & KMOD_CTRL) != 0);
+    float fwd = 0.0f;
+    if (key_down(SDL_SCANCODE_UP, 0xC8u)   || key_down(SDL_SCANCODE_W, 0x11u)) fwd += 1.0f;
+    if (key_down(SDL_SCANCODE_DOWN, 0xD0u) || key_down(SDL_SCANCODE_S, 0x1Fu)) fwd -= 1.0f;
+    float turn = 0.0f;
+    if (key_down(SDL_SCANCODE_RIGHT, 0xCDu) || key_down(SDL_SCANCODE_D, 0x20u)) turn += 1.0f;
+    if (key_down(SDL_SCANCODE_LEFT, 0xCBu)  || key_down(SDL_SCANCODE_A, 0x1Eu)) turn -= 1.0f;
+
+    if (g_gamepad) {
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ||
+            SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 12000) {
+            shift_down = true;
+        }
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_A)) space_down = true;
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_B)) ctrl_down  = true;
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_DPAD_UP))    fwd  =  1.0f;
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_DPAD_DOWN))  fwd  = -1.0f;
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) turn =  1.0f;
+        if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_DPAD_LEFT))  turn = -1.0f;
+        float lx = (float)SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+        float ly = -(float)SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+        if (lx >  0.2f || lx < -0.2f) turn = lx;
+        if (ly >  0.2f || ly < -0.2f) fwd  = ly;
+    }
+    hold_sleigh  = shift_down;
+    hold_climb   = space_down;
+    hold_descend = ctrl_down;
+    fwd_axis     = fwd;
+    turn_axis    = turn;
 }
 
 void register_input_stubs() {

@@ -1975,6 +1975,7 @@ static void dev_Present(CpuCtx* ctx) {
         dev->ring_idx = (dev->ring_idx + 1u) % 3u;
         dev->ring_off = 0;
         dev->frame_count++;
+        mods_sleigh_on_frame_begin();
         if (g_scit_prof_frames && dev->frame_count <= 140) {
             static uint64_t prev_ns = 0;
             uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -2344,6 +2345,28 @@ static void dev_DrawIndexedPrimitive(CpuCtx* ctx) {
         uint32_t ioff = start_i * (is32 ? 4u : 2u);
         [dev->encoder drawIndexedPrimitives:mpt indexCount:icnt indexType:itype indexBuffer:dev->cur_ib->mtl_buf indexBufferOffset:ioff instanceCount:1 baseVertex:base_v baseInstance:0];
         dev->draw_count++;
+        if (dev->cur_vs && !dev->cur_vs->is_pixel && dev->ds && dev->rt[0]) {
+            __unsafe_unretained id<MTLTexture> rt0_tex = SURFACE_MTL_TEX(dev, dev->rt[0]);
+            __unsafe_unretained id<MTLTexture> ds_tex  = SURFACE_MTL_TEX(dev, dev->ds);
+            if (rt0_tex && ds_tex) {
+                bool clobbered = false;
+                mods_sleigh_on_draw_indexed(dev->mtl_dev, dev->encoder,
+                                            rt0_tex.pixelFormat, ds_tex.pixelFormat,
+                                            (uint32_t)rt0_tex.width, (uint32_t)rt0_tex.height,
+                                            dev->bb_width, dev->bb_height,
+                                            true,
+                                            dev->cur_vs->compiled.max_const_f,
+                                            dev->vs_const_f,
+                                            clobbered);
+                if (clobbered) {
+                    dev->enc_pso = nil;
+                    dev->enc_dss = nil;
+                    dev->enc_cull = 0xFFFFFFFFu;
+                    dev->enc_tex[0] = nil;
+                    dev->enc_samp[0] = nil;
+                }
+            }
+        }
     }
     ret_stdcall(ctx, 7, 0);
 }

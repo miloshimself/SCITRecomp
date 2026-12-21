@@ -105,3 +105,18 @@ uint32_t d3d9_calc_surface_bytes(uint32_t format, uint32_t width, uint32_t heigh
 D3D9Texture* d3d9_create_texture_internal(D3D9Device* dev, int kind, uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t usage, uint32_t fmt);
 void d3d9_upload_surface_data(D3D9Surface* surf, const void* src, uint32_t src_pitch);
 void d3d9_upload_volume_level(D3D9Texture* tex, uint32_t level, const void* src, uint32_t row_pitch, uint32_t slice_pitch);
+
+#ifdef __OBJC__
+// Optional Flying Sleigh mod render hooks (no-op fast path when mod is inactive)
+void mods_sleigh_on_frame_begin();
+void mods_sleigh_on_draw_indexed(id<MTLDevice> mtl_dev,
+                                 id<MTLRenderCommandEncoder> enc,
+                                 MTLPixelFormat color_fmt,
+                                 MTLPixelFormat depth_fmt,
+                                 uint32_t rt_w, uint32_t rt_h,
+                                 uint32_t bb_w, uint32_t bb_h,
+                                 bool has_depth,
+                                 uint32_t vs_max_const_f,
+                                 const float* vs_const_f,
+                                 bool& out_state_clobbered);
+#endif

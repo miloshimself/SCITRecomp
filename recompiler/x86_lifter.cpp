@@ -337,6 +337,21 @@ std::string lift_function_to_c(const LoadedModule& mod, const FunctionCFG& fcfg,
         os << "    ";
         lctx.total_lifted_insns++;
 
+        // High-FPS fix for SelfMoving::Update (0x0041D830, Buffer / Pusher_A..C):
+        // The original instruction at 0x0041D922 loads a hardcoded 0.001f per-frame
+        // displacement threshold and zeros speed whenever |new_pos - old_pos| < 0.001f.
+        // Because first-frame acceleration from rest travels O(dt^2), Buffer stalls
+        // above 111.8 FPS (e.g. 120Hz ProMotion), Pusher_A/B above 138.7 FPS, and
+        // Pusher_C above 182.6 FPS. Zero speed only when actually hitting a joint stop.
+        if (va == 0x0041D922u && fcfg.entry_va == 0x0041D830u) {
+            os << "{ float _spd = MEMF32(ctx->esi + 0x58u); "
+               << "double _raw = (double)ctx->xmm[3].f[0] + (double)_spd * (double)MEMF32(ctx->ebp + 0x08u); "
+               << "float _jmin = MEMF32(ctx->eax + 0x10u); float _jmax = MEMF32(ctx->eax + 0x14u); "
+               << "int _at_stop = (_raw <= (double)_jmin && _spd < 0.0f) || (_raw >= (double)_jmax && _spd > 0.0f); "
+               << "XmmReg _z = {0}; _z.f[0] = _at_stop ? 1e30f : -1.0f; ctx->xmm[0] = _z; }\n";
+            continue;
+        }
+
         auto emit_alu_bin = [&](const char* fn8, const char* fn16, const char* fn32) {
             uint8_t sz = ops[0].size;
             const char* fn = (sz == 1) ? fn8 : (sz == 2) ? fn16 : fn32;

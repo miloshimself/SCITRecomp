@@ -4,6 +4,8 @@
 #include <capstone/capstone.h>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -44,6 +46,27 @@ static std::string c_escape(const std::string& s) {
         else out += c;
     }
     return out;
+}
+
+static bool write_file_if_changed(const std::string& path, const std::string& content) {
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+        std::ostringstream existing;
+        existing << in.rdbuf();
+        if (existing.str() == content) {
+            return false;
+        }
+    }
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "FATAL: failed to write %s\n", path.c_str());
+        return false;
+    }
+    if (!content.empty()) {
+        std::fwrite(content.data(), 1, content.size(), f);
+    }
+    std::fclose(f);
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -145,28 +168,41 @@ int main(int argc, char** argv) {
 
     // 4. Write recomp_decls.h
     {
-        FILE* f = std::fopen((out_dir + "/recomp_decls.h").c_str(), "w");
-        std::fprintf(f, "#pragma once\n#include \"../runtime/cpu_ctx.hpp\"\n\n");
+        std::string buf = "#pragma once\n#include \"../runtime/cpu_ctx.hpp\"\n\n";
         std::vector<uint32_t> sorted_entries(lctx.all_func_entries.begin(), lctx.all_func_entries.end());
         std::sort(sorted_entries.begin(), sorted_entries.end());
+        char line[64];
         for (uint32_t va : sorted_entries) {
-            std::fprintf(f, "void sub_%08X(CpuCtx* ctx);\n", va);
+            std::snprintf(line, sizeof(line), "void sub_%08X(CpuCtx* ctx);\n", va);
+            buf += line;
         }
-        std::fclose(f);
+        write_file_if_changed(out_dir + "/recomp_decls.h", buf);
     }
 
     // 5. Lift functions into sharded .c files (~400 functions per shard)
     const size_t kFuncsPerShard = 400;
     size_t shard_idx = 0;
     size_t cur_in_shard = 0;
-    FILE* sf = nullptr;
+    size_t written_shards = 0;
+    std::string cur_shard_path;
+    std::string cur_shard_buf;
+
+    auto flush_shard = [&]() {
+        if (!cur_shard_path.empty()) {
+            if (write_file_if_changed(cur_shard_path, cur_shard_buf)) {
+                written_shards++;
+            }
+            cur_shard_path.clear();
+            cur_shard_buf.clear();
+        }
+    };
 
     auto open_next_shard = [&]() {
-        if (sf) std::fclose(sf);
+        flush_shard();
         char sname[64];
         std::snprintf(sname, sizeof(sname), "%s/shard_%03zu.c", out_dir.c_str(), shard_idx++);
-        sf = std::fopen(sname, "w");
-        std::fprintf(sf, "#include \"recomp_decls.h\"\n\n");
+        cur_shard_path = sname;
+        cur_shard_buf = "#include \"recomp_decls.h\"\n\n";
         cur_in_shard = 0;
     };
 
@@ -175,20 +211,20 @@ int main(int argc, char** argv) {
 
     for (size_t mi = 0; mi < modules.size(); mi++) {
         for (const auto& fcfg : cfgs[mi].functions) {
-            if (!sf || cur_in_shard >= kFuncsPerShard) {
+            if (cur_shard_path.empty() || cur_in_shard >= kFuncsPerShard) {
                 open_next_shard();
             }
             std::string code = lift_function_to_c(modules[mi], fcfg, lctx);
-            std::fwrite(code.data(), 1, code.size(), sf);
-            std::fputc('\n', sf);
+            cur_shard_buf += code;
+            cur_shard_buf += '\n';
             all_emitted_vas.push_back(fcfg.entry_va);
             cur_in_shard++;
         }
     }
-    if (sf) std::fclose(sf);
+    flush_shard();
 
-    std::printf("[recomp] Emitted %zu shards (%zu functions), lifted %llu insns, unhandled %llu insns\n",
-                shard_idx, all_emitted_vas.size(),
+    std::printf("[recomp] Emitted %zu shards (%zu updated, %zu functions), lifted %llu insns, unhandled %llu insns\n",
+                shard_idx, written_shards, all_emitted_vas.size(),
                 (unsigned long long)lctx.total_lifted_insns,
                 (unsigned long long)lctx.total_unhandled_insns);
 
@@ -204,56 +240,62 @@ int main(int argc, char** argv) {
 
     // 6. Write recomp_registry.c (module descriptors, exports, IAT patches, thunks, function dispatch table)
     {
-        FILE* f = std::fopen((out_dir + "/recomp_registry.c").c_str(), "w");
-        std::fprintf(f, "#include \"recomp_decls.h\"\n#include \"../runtime/recomp_registry.h\"\n\n");
+        std::ostringstream reg;
+        char line[512];
+        reg << "#include \"recomp_decls.h\"\n#include \"../runtime/recomp_registry.h\"\n\n";
 
         // Modules
-        std::fprintf(f, "const RecompModuleDesc g_recomp_modules[] = {\n");
+        reg << "const RecompModuleDesc g_recomp_modules[] = {\n";
         for (size_t i = 0; i < modules.size(); i++) {
             const auto& m = modules[i];
-            std::fprintf(f, "    { \"%s\", \"%s\", 0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu, %d },\n",
+            std::snprintf(line, sizeof(line), "    { \"%s\", \"%s\", 0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu, %d },\n",
                          c_escape(m.name).c_str(), c_escape(kModules[i].filename).c_str(),
                          m.orig_image_base, m.target_base, m.size_of_image, m.entry_va, m.is_dll ? 1 : 0);
+            reg << line;
         }
-        std::fprintf(f, "};\nconst uint32_t g_recomp_module_count = %zuu;\n\n", modules.size());
+        reg << "};\nconst uint32_t g_recomp_module_count = " << modules.size() << "u;\n\n";
 
         // Exports
-        std::fprintf(f, "const RecompExportDesc g_recomp_exports[] = {\n");
+        reg << "const RecompExportDesc g_recomp_exports[] = {\n";
         size_t total_exports = 0;
         for (const auto& m : modules) {
             for (const auto& e : m.exports) {
-                std::fprintf(f, "    { \"%s\", \"%s\", %uu, 0x%08Xu },\n",
+                std::snprintf(line, sizeof(line), "    { \"%s\", \"%s\", %uu, 0x%08Xu },\n",
                              c_escape(m.name).c_str(), c_escape(e.name).c_str(), e.ordinal, e.va);
+                reg << line;
                 total_exports++;
             }
         }
-        std::fprintf(f, "};\nconst uint32_t g_recomp_export_count = %zuu;\n\n", total_exports);
+        reg << "};\nconst uint32_t g_recomp_export_count = " << total_exports << "u;\n\n";
 
         // Thunks
-        std::fprintf(f, "const RecompThunkDesc g_recomp_thunks[] = {\n");
+        reg << "const RecompThunkDesc g_recomp_thunks[] = {\n";
         for (const auto& t : thunks) {
-            std::fprintf(f, "    { %uu, 0x%08Xu, \"%s\", \"%s\", %uu, %d },\n",
+            std::snprintf(line, sizeof(line), "    { %uu, 0x%08Xu, \"%s\", \"%s\", %uu, %d },\n",
                          t.id, t.va, c_escape(t.dll_name).c_str(), c_escape(t.func_name).c_str(),
                          t.ordinal, t.is_ordinal ? 1 : 0);
+            reg << line;
         }
-        std::fprintf(f, "};\nconst uint32_t g_recomp_thunk_count = %zuu;\n\n", thunks.size());
+        reg << "};\nconst uint32_t g_recomp_thunk_count = " << thunks.size() << "u;\n\n";
 
         // IAT patches
-        std::fprintf(f, "const RecompIatPatch g_recomp_iat_patches[] = {\n");
+        reg << "const RecompIatPatch g_recomp_iat_patches[] = {\n";
         for (const auto& p : all_iat_patches) {
-            std::fprintf(f, "    { 0x%08Xu, 0x%08Xu },\n", p.first, p.second);
+            std::snprintf(line, sizeof(line), "    { 0x%08Xu, 0x%08Xu },\n", p.first, p.second);
+            reg << line;
         }
-        std::fprintf(f, "};\nconst uint32_t g_recomp_iat_patch_count = %zuu;\n\n", all_iat_patches.size());
+        reg << "};\nconst uint32_t g_recomp_iat_patch_count = " << all_iat_patches.size() << "u;\n\n";
 
         // Function dispatch table (sorted by VA)
         std::sort(all_emitted_vas.begin(), all_emitted_vas.end());
-        std::fprintf(f, "const RecompFuncEntry g_recomp_funcs[] = {\n");
+        reg << "const RecompFuncEntry g_recomp_funcs[] = {\n";
         for (uint32_t va : all_emitted_vas) {
-            std::fprintf(f, "    { 0x%08Xu, sub_%08X },\n", va, va);
+            std::snprintf(line, sizeof(line), "    { 0x%08Xu, sub_%08X },\n", va, va);
+            reg << line;
         }
-        std::fprintf(f, "};\nconst uint32_t g_recomp_func_count = %zuu;\n", all_emitted_vas.size());
+        reg << "};\nconst uint32_t g_recomp_func_count = " << all_emitted_vas.size() << "u;\n";
 
-        std::fclose(f);
+        write_file_if_changed(out_dir + "/recomp_registry.c", reg.str());
     }
 
     return 0;
